@@ -4,7 +4,7 @@ Vision-parity 15 Hz RL harness for *The Legend of Zelda* (NES) built over `trifo
 
 ## Prerequisites
 
-- Sibling `../triforce` checkout with compiled `triforce/triforce/_native.abi3.so`
+- Sibling `../triforce` ([Triforce](https://github.com/DarkAutumn/triforce), all credit belongs to [DarkAutumn](https://github.com/DarkAutumn)) checkout with compiled `triforce/triforce/_native.abi3.so`
 - *The Legend of Zelda (USA)* Rev 0 (`PRG0`) ROM (128 KiB PRG payload SHA-1 `a12d74c73a0481599a5d832361d168f4737bbcf6`), placed in `../Rom/*.nes`, `../triforce/roms/zelda.nes`, or pointed to by `TRIFORCE_ROM`.
 
 ## Architecture Highlights
