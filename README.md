@@ -23,7 +23,13 @@ uv run pytest -v
 # Multi-worker throughput benchmark (14 workers, 112 envs)
 uv run loz-harness bench --envs 112 --workers 14 --steps 300 --policy uniform
 
-# Goal 0 baseline evaluations (null, uniform, sticky:8)
-uv run loz-harness eval --suite sanity --state 1_53s_0 --policy uniform --episodes 200
+# Goal 0 baseline evaluations (null, uniform, sticky:8) + record transcripts
+uv run loz-harness eval --suite sanity --state 1_53s_0 --policy uniform --episodes 200 --record 5 --out recordings
 uv run loz-harness eval --suite goal0 --policy sticky:8 --episodes 200
+
+# Deterministically verify recorded transcripts
+uv run loz-harness replay recordings/*.json
+
+# Watch replays in the browser (includes Cortex thought/decision & Hippocampus memory trace stream)
+uv run loz-harness view recordings --port 8765 --open
 ```
