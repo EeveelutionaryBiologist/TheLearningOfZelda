@@ -10,7 +10,7 @@ Implements §3.1 and §3.2 of zelda1_brainstorm_and_harness.md:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -241,7 +241,10 @@ class ZeldaSession:
                 self._just_exited_cave_latch = False
                 self._cave_exit_tile = None
 
-    def _skip_uncontrollable(self) -> int:
+    def _skip_uncontrollable(
+        self,
+        frame_hook: Callable[[int, str, np.ndarray, np.ndarray | None], None] | None = None,
+    ) -> int:
         skipped = 0
         for _ in range(MAX_UNCONTROLLABLE_FRAMES):
             ram = self.game.ram()
@@ -250,9 +253,15 @@ class ZeldaSession:
                 break
             self.game.press(BTN_NONE, 1)
             skipped += 1
+            if frame_hook is not None:
+                frame_hook(BTN_NONE, "skip", self.game.ram(), self.game.screen() if self.render else None)
         return skipped
 
-    def _select_b_item(self, target_slot: int) -> int:
+    def _select_b_item(
+        self,
+        target_slot: int,
+        frame_hook: Callable[[int, str, np.ndarray, np.ndarray | None], None] | None = None,
+    ) -> int:
         ram = self.game.ram()
         if int(ram[ADDR_SELECTED_ITEM]) == target_slot:
             return 0
@@ -261,20 +270,24 @@ class ZeldaSession:
         if submenu_way(ram, int(ram[ADDR_SELECTED_ITEM]), target_slot) is None:
             return 0
 
+        def _press_menu(pad: int) -> np.ndarray:
+            self.game.press(pad, 1)
+            r = self.game.ram()
+            if frame_hook is not None:
+                frame_hook(pad, "menu", r, self.game.screen() if self.render else None)
+            return r
+
         start_frame = int(self.game.frame)
         active_state = 8 if int(ram[ADDR_LEVEL]) == 0 else 7
-        self.game.press(BTN_START, 1)
-        ram = self.game.ram()
+        ram = _press_menu(BTN_START)
         if int(ram[ADDR_SUBMENU_STATE]) == 0:
-            self.game.press(BTN_START, 1)
-            ram = self.game.ram()
+            ram = _press_menu(BTN_START)
 
         if int(ram[ADDR_SUBMENU_STATE]) != 0:
             for _ in range(MAX_OPEN_FRAMES):
                 if int(ram[ADDR_SUBMENU_STATE]) == active_state:
                     break
-                self.game.press(BTN_NONE, 1)
-                ram = self.game.ram()
+                ram = _press_menu(BTN_NONE)
 
             for _ in range(MAX_SELECT_FRAMES):
                 if int(ram[ADDR_SUBMENU_STATE]) != active_state:
@@ -282,8 +295,7 @@ class ZeldaSession:
                 selected = int(ram[ADDR_SELECTED_ITEM])
                 way = submenu_way(ram, selected, target_slot) if selected != target_slot else None
                 if way is None:
-                    self.game.press(BTN_START, 1)
-                    ram = self.game.ram()
+                    ram = _press_menu(BTN_START)
                     break
                 direction, _ = way
                 search_dir = int(ram[ADDR_SEARCH_DIR])
@@ -292,14 +304,12 @@ class ZeldaSession:
                     pad |= BTN_UP
                 if submenu_search(ram, selected, direction) == target_slot:
                     pad |= BTN_START
-                self.game.press(pad, 1)
-                ram = self.game.ram()
+                ram = _press_menu(pad)
 
             for _ in range(MAX_CLOSE_FRAMES):
                 if int(ram[ADDR_SUBMENU_STATE]) == 0:
                     break
-                self.game.press(BTN_NONE, 1)
-                ram = self.game.ram()
+                ram = _press_menu(BTN_NONE)
 
         return int(self.game.frame) - start_frame
 
@@ -394,6 +404,7 @@ class ZeldaSession:
         move_face: int,
         use_weapon: int,
         intent: Intent | None = None,
+        frame_hook: Callable[[int, str, np.ndarray, np.ndarray | None], None] | None = None,
     ) -> StepOutcome:
         """Execute one 15 Hz decision (`frame_skip = 4`) with turn-assist & auto-submenu."""
         active_intent = intent if intent is not None else Intent.combat()
@@ -405,7 +416,7 @@ class ZeldaSession:
         menu_frames = 0
         if use_weapon in WEAPON_TO_B_SLOT:
             target_slot = WEAPON_TO_B_SLOT[use_weapon]
-            menu_frames = self._select_b_item(target_slot)
+            menu_frames = self._select_b_item(target_slot, frame_hook=frame_hook)
 
         # 2. 4-frame gameplay window with $394 off-grid turn-align helper
         flashing_slots: set[int] = set()
@@ -452,8 +463,11 @@ class ZeldaSession:
             play_frames += 1
             ram = self.game.ram()
 
-            if self.render and self._rgb_4f is not None:
-                self._rgb_4f[f] = self.game.screen()
+            frame_rgb = self.game.screen() if self.render else None
+            if frame_rgb is not None and self._rgb_4f is not None:
+                self._rgb_4f[f] = frame_rgb
+            if frame_hook is not None:
+                frame_hook(pad, "play", ram, frame_rgb)
 
             # Track 4-frame flashing across all sprites
             if int(ram[ADDR_OBJ_INVINCIBILITY]) > 0:
@@ -486,7 +500,7 @@ class ZeldaSession:
                 break
 
         # 3. Auto-skip uncontrollable scroll / cave / triforce transition modes
-        skip_frames = self._skip_uncontrollable()
+        skip_frames = self._skip_uncontrollable(frame_hook=frame_hook)
         ram = self.game.ram()
 
         # 4. Update cave-mouth hysteresis & room-relative clock

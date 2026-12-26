@@ -24,6 +24,7 @@ class Scenario:
     max_containers: int | None = None
     ram_overrides: dict[str, int] = field(default_factory=dict)
     max_decisions: int = 900  # 60 seconds @ 15 Hz
+    no_damage_decisions: int = 0  # optional triforce-style bootstrap truncation (0 = disabled)
     end_on: tuple[str, ...] = ("death", "room_clear", "exited_room")
     initial_intent: Intent = field(default_factory=Intent.combat)
     archetype: str = "custom"
@@ -40,6 +41,7 @@ class Scenario:
             "max_containers": self.max_containers,
             "ram_overrides": dict(self.ram_overrides),
             "max_decisions": self.max_decisions,
+            "no_damage_decisions": self.no_damage_decisions,
             "end_on": list(self.end_on),
             "initial_intent": self.initial_intent.to_dict(),
             "archetype": self.archetype,
@@ -55,57 +57,59 @@ GOAL0_BUCKETS: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {
     "B0_flyers_swarmers_splitters": (
         0.18,
         (
-            ("3_5a", "blue_keese"),
-            ("3_49", "blue_keese_zol"),
+            ("3_5a", "blue_keese_trap"),
+            ("3_49", "keese_zol_bubble"),
             ("1_43", "blue_gel"),
-            ("3_7b", "zol"),
-            ("3_6b", "zol"),
-            ("3_4c", "zol"),
-            ("0_67", "tektite"),
-            ("0_58", "tektite"),
+            ("3_7b", "zol_6"),
+            ("3_6b", "zol_5"),
+            ("3_4c", "zol_trap"),
+            ("0_76", "red_tektite"),
+            ("0_2c", "red_tektite"),
         ),
     ),
     "B1_walkers_chargers": (
-        0.17,
+        0.18,
         (
-            ("1_63", "stalfos"),
-            ("1_53", "stalfos"),
-            ("1_33", "stalfos"),
-            ("2_7e", "rope"),
-            ("2_6e", "rope"),
-            ("2_4e", "rope"),
-            ("2_2e", "rope"),
-            ("0_48", "leever"),
+            ("1_63", "stalfos_3"),
+            ("1_53", "stalfos_5"),
+            ("1_33", "stalfos_3"),
+            ("2_7e", "rope_5"),
+            ("2_6e", "rope_3"),
+            ("2_4e", "rope_5"),
+            ("2_2e", "rope_8"),
+            ("0_48", "red_leever"),
         ),
     ),
     "B2_shooters_shielding": (
-        0.22,
+        0.24,
         (
-            ("1_44", "red_goriya"),
-            ("1_23", "red_goriya"),
-            ("2_5e", "red_goriya"),
-            ("2_1e", "red_goriya"),
-            ("0_68", "octorok_moblin"),
-            ("0_58", "octorok_moblin"),
-            ("0_38", "zora"),
+            ("1_44", "red_goriya_3"),
+            ("1_23", "red_goriya_3"),
+            ("2_5e", "red_goriya_5"),
+            ("2_1e", "red_goriya_5"),
+            ("0_68", "red_octorok"),
+            ("0_58", "mixed_octorok"),
+            ("0_38", "octorok_zora"),
+            ("0_5c", "red_moblin"),
+            ("0_52", "mixed_moblin"),
         ),
     ),
     "B3_red_darknut_bubble": (
-        0.25,
+        0.24,
         (
-            ("3_5b", "red_darknut"),
-            ("3_5c", "red_darknut"),
+            ("3_5b", "red_darknut_3"),
+            ("3_5c", "red_darknut_3"),
             ("3_59", "red_darknut_5"),
             ("3_69", "red_darknut_8"),
         ),
     ),
-    "B4_traps_wallmaster_boss": (
-        0.18,
+    "B4_bosses_special": (
+        0.16,
         (
-            ("1_45", "wallmaster"),
-            ("1_22e", "blade_trap"),
             ("1_35", "aquamentus"),
+            ("2_3e", "moldorm"),
             ("3_4d", "manhandla"),
+            ("1_45", "wallmaster"),
         ),
     ),
 }

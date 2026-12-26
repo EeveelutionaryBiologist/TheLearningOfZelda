@@ -1,7 +1,9 @@
 """LozEnv: single-environment Gymnasium wrapper over ``LozVecEnv`` (mirroring ``BotaEnv``)."""
 from __future__ import annotations
 
-from typing import Any
+import os
+from pathlib import Path
+from typing import Any, Mapping
 
 import gymnasium as gym
 from gymnasium.vector import AutoresetMode
@@ -71,6 +73,23 @@ class LozEnv(gym.Env):
 
     def close(self) -> None:
         self.vec.close()
+
+    def transcript(
+        self,
+        *,
+        policy_name: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return self.vec.transcript(0, policy_name=policy_name, telemetry=telemetry)
+
+    def save_transcript(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        policy_name: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> Path:
+        return self.vec.save_transcript(0, path, policy_name=policy_name, telemetry=telemetry)
 
     def describe(self) -> dict[str, Any]:
         return self.vec.describe()

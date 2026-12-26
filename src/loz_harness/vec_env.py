@@ -1,10 +1,13 @@
 """Vectorized multi-worker Gymnasium environment over ``triforce._native.Game``."""
 from __future__ import annotations
 
+import hashlib
 import multiprocessing as mp
 from multiprocessing.connection import Connection
+import os
+from pathlib import Path
 import traceback
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import gymnasium as gym
 from gymnasium.vector import AutoresetMode
@@ -15,6 +18,7 @@ from .constants import (
     REASON_DEATH,
     REASON_EXITED_ROOM,
     REASON_FAULT,
+    REASON_NO_DAMAGE,
     REASON_NONE,
     REASON_ROOM_CLEAR,
     REASON_TIME_LIMIT,
@@ -30,10 +34,20 @@ from .task import Columns, EpisodeResult, StepData, Task
 MAX_RECOMMENDED_WORKERS = 14  # 7950X3D headroom rule (keep >= 1 core free)
 
 
+def state_signature(ram: np.ndarray, play_frames: int, decisions: int) -> str:
+    """Compact deterministic SHA-1 digest of the live NES state at episode end."""
+    h = hashlib.sha1()
+    h.update(ram.tobytes())
+    h.update(int(play_frames).to_bytes(8, "little"))
+    h.update(int(decisions).to_bytes(8, "little"))
+    return h.hexdigest()[:16]
+
+
 def _evaluate_end(
     outcome: StepOutcome,
     scenario: Scenario,
     decisions: int,
+    decisions_since_damage: int = 0,
 ) -> tuple[bool, bool, int]:
     """Return ``(terminated, truncated, reason_idx)`` for one stepped environment."""
     end_on = scenario.end_on
@@ -48,6 +62,8 @@ def _evaluate_end(
         return True, False, REASON_EXITED_ROOM
     if scenario.max_decisions > 0 and decisions >= scenario.max_decisions:
         return False, True, REASON_TIME_LIMIT
+    if scenario.no_damage_decisions > 0 and decisions_since_damage >= scenario.no_damage_decisions:
+        return False, True, REASON_NO_DAMAGE
     return False, False, REASON_NONE
 
 
@@ -67,6 +83,7 @@ class _LocalSlot:
         states_dir: str | None,
         vision_jitter_px: float,
         vision_drop_prob: float,
+        record: bool = False,
     ) -> None:
         self.env_index = env_index
         self.session = ZeldaSession(
@@ -76,6 +93,7 @@ class _LocalSlot:
             vision_jitter_px=vision_jitter_px,
             vision_drop_prob=vision_drop_prob,
         )
+        self.record = bool(record)
         self.scenario: Scenario | None = None
         self.intent: Intent = Intent.combat()
         self.seed: int = seed
@@ -83,12 +101,16 @@ class _LocalSlot:
         self.needs_reset: bool = False
         self.last_obs: dict[str, np.ndarray] | None = None
         self.last_rgb_4f: np.ndarray | None = None
+        self.actions: list[list[int]] = []
+        self.decisions_since_damage: int = 0
 
     def do_reset(self, scenario: Scenario, seed: int) -> dict[str, Any]:
         self.scenario = scenario
         self.intent = scenario.initial_intent
         self.seed = int(seed)
         self.needs_reset = False
+        self.actions = []
+        self.decisions_since_damage = 0
         try:
             out = self.session.reset(
                 state=scenario.state,
@@ -117,6 +139,8 @@ class _LocalSlot:
                 "decisions": 0,
                 "fault": None,
                 "rgb_4f": out.rgb_4f,
+                "actions": None,
+                "signature": None,
             }
         except Exception as exc:
             return self._fault_reply(exc, reset=True)
@@ -126,12 +150,34 @@ class _LocalSlot:
             self.intent = intent
         assert self.scenario is not None, "reset() must be called before step()"
         try:
+            if self.record:
+                self.actions.append([int(move_face), int(use_weapon)])
             out = self.session.step_15hz(move_face, use_weapon, intent=self.intent)
             self.last_obs = out.obs
             self.last_rgb_4f = out.rgb_4f
-            term, trunc, reason = _evaluate_end(out, self.scenario, self.session.episode_decisions)
+            ev = out.privileged.events
+            if (
+                ev[EVENT_NAMES.index("damage_dealt")] > 0.0
+                or ev[EVENT_NAMES.index("damage_taken")] > 0.0
+                or ev[EVENT_NAMES.index("exited_room")] > 0.5
+            ):
+                self.decisions_since_damage = 0
+            else:
+                self.decisions_since_damage += 1
+            term, trunc, reason = _evaluate_end(
+                out, self.scenario, self.session.episode_decisions, self.decisions_since_damage
+            )
+            rec_actions: list[list[int]] | None = None
+            sig: str | None = None
             if term or trunc:
                 self.needs_reset = True
+                if self.record:
+                    rec_actions = list(self.actions)
+                    sig = state_signature(
+                        self.session.game.ram(),
+                        self.session.episode_play_frames,
+                        self.session.episode_decisions,
+                    )
             return {
                 "obs": out.obs,
                 "events": out.privileged.events,
@@ -146,10 +192,26 @@ class _LocalSlot:
                 "decisions": self.session.episode_decisions,
                 "fault": None,
                 "rgb_4f": out.rgb_4f,
+                "actions": rec_actions,
+                "signature": sig,
             }
         except Exception as exc:
             self.needs_reset = True
             return self._fault_reply(exc, reset=False)
+
+    def snapshot_recording(self) -> tuple[list[list[int]], str, int, int, int]:
+        sig = state_signature(
+            self.session.game.ram(),
+            self.session.episode_play_frames,
+            self.session.episode_decisions,
+        )
+        return (
+            list(self.actions),
+            sig,
+            self.session.episode_play_frames,
+            self.session.episode_total_frames,
+            self.session.episode_decisions,
+        )
 
     def _fault_reply(self, exc: Exception, reset: bool) -> dict[str, Any]:
         obs = self.last_obs
@@ -170,6 +232,8 @@ class _LocalSlot:
             "decisions": self.session.episode_decisions,
             "fault": {"type": type(exc).__name__, "message": str(exc), "trace": traceback.format_exc()},
             "rgb_4f": None,
+            "actions": list(self.actions) if self.record else None,
+            "signature": None,
         }
 
 
@@ -181,9 +245,10 @@ def _worker_main(
     states_dir: str | None,
     vision_jitter_px: float,
     vision_drop_prob: float,
+    record: bool,
 ) -> None:
     slots: list[_LocalSlot] = [
-        _LocalSlot(idx, sd, render, states_dir, vision_jitter_px, vision_drop_prob)
+        _LocalSlot(idx, sd, render, states_dir, vision_jitter_px, vision_drop_prob, record=record)
         for idx, sd in zip(env_indices, seeds)
     ]
     try:
@@ -212,6 +277,9 @@ def _worker_main(
                     if intent is not None:
                         slot.intent = intent
                 conn.send("ok")
+            elif cmd == "snapshot_recording":
+                local_idx = int(payload)
+                conn.send(slots[local_idx].snapshot_recording())
     finally:
         conn.close()
 
@@ -231,6 +299,7 @@ class LozVecEnv(gym.vector.VectorEnv):
         workers: int = 1,
         autoreset_mode: AutoresetMode = AutoresetMode.NEXT_STEP,
         render: bool = False,
+        record: bool = False,
         states_dir: str | None = None,
         vision_jitter_px: float = 0.0,
         vision_drop_prob: float = 0.0,
@@ -245,6 +314,7 @@ class LozVecEnv(gym.vector.VectorEnv):
         self.workers = min(int(workers), self.num_envs)
         self.autoreset_mode = autoreset_mode
         self.render_frames = bool(render)
+        self.record = bool(record)
         self.states_dir = states_dir
         self.vision_jitter_px = float(vision_jitter_px)
         self.vision_drop_prob = float(vision_drop_prob)
@@ -264,6 +334,7 @@ class LozVecEnv(gym.vector.VectorEnv):
         self._ep_kills_by_type: list[dict[int, int]] = [{} for _ in range(self.num_envs)]
         self._needs_autoreset = np.zeros(self.num_envs, dtype=np.bool_)
         self._pending_intents: list[Intent | None] = [None] * self.num_envs
+        self._last_transcripts: list[dict[str, Any] | None] = [None] * self.num_envs
         self._closed = False
 
         # Partition envs across workers
@@ -282,6 +353,7 @@ class LozVecEnv(gym.vector.VectorEnv):
                     self.states_dir,
                     self.vision_jitter_px,
                     self.vision_drop_prob,
+                    record=self.record,
                 )
                 for i in range(self.num_envs)
             ]
@@ -301,6 +373,7 @@ class LozVecEnv(gym.vector.VectorEnv):
                         self.states_dir,
                         self.vision_jitter_px,
                         self.vision_drop_prob,
+                        self.record,
                     ),
                     daemon=True,
                 )
@@ -458,8 +531,29 @@ class LozVecEnv(gym.vector.VectorEnv):
                 verdict = self.task.success(ep_res)
                 if verdict is not None:
                     ep_res = EpisodeResult(**{**ep_res.__dict__, "success": verdict})
+                self.task.on_episode_end(ep_res)
                 results[i] = ep_res
                 has_result[i] = True
+                if self.record and sc is not None and rep.get("actions") is not None:
+                    from .replay import build_transcript
+
+                    self._last_transcripts[i] = build_transcript(
+                        scenario=sc,
+                        seed=int(self._ep_seeds[i]),
+                        actions=rep["actions"],
+                        result={
+                            "reason": ep_res.reason,
+                            "terminated": ep_res.terminated,
+                            "truncated": ep_res.truncated,
+                            "play_frames": ep_res.play_frames,
+                            "total_frames": ep_res.total_frames,
+                            "decisions": ep_res.decisions,
+                            "total_reward": ep_res.total_reward,
+                            "events": ep_res.events,
+                            "success": ep_res.success,
+                        },
+                        signature=str(rep.get("signature") or ""),
+                    )
 
         info: dict[str, Any] = {
             "events": events_arr,
@@ -472,6 +566,67 @@ class LozVecEnv(gym.vector.VectorEnv):
         if self.render_frames:
             info["rgb_4f"] = np.stack([r["rgb_4f"] for r in replies], axis=0)
         return obs, rewards, terminated, truncated, info
+
+    def transcript(
+        self,
+        env_index: int = 0,
+        *,
+        policy_name: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return the last finished (or currently running) episode transcript for ``env_index``."""
+        if not self.record:
+            raise RuntimeError("Recording is disabled; construct LozVecEnv/LozEnv with record=True.")
+        from .replay import build_transcript
+
+        t = self._last_transcripts[env_index]
+        if t is None:
+            sc = self._ep_scenarios[env_index]
+            if sc is None:
+                raise RuntimeError("reset() must be called before transcript()")
+            if self._local_slots is not None:
+                actions, sig, play_f, total_f, decs = self._local_slots[env_index].snapshot_recording()
+            else:
+                w_idx = env_index % self.workers
+                local_idx = self._partitions[w_idx].index(env_index)
+                self._conns[w_idx].send(("snapshot_recording", local_idx))
+                actions, sig, play_f, total_f, decs = self._conns[w_idx].recv()
+            t = build_transcript(
+                scenario=sc,
+                seed=int(self._ep_seeds[env_index]),
+                actions=actions,
+                result={
+                    "reason": "running",
+                    "terminated": False,
+                    "truncated": False,
+                    "play_frames": play_f,
+                    "total_frames": total_f,
+                    "decisions": decs,
+                    "total_reward": float(self._ep_rewards[env_index]),
+                    "events": {n: float(v) for n, v in zip(EVENT_NAMES, self._ep_events[env_index])},
+                    "success": None,
+                },
+                signature=sig,
+            )
+        else:
+            t = dict(t)
+        if policy_name is not None:
+            t["policy"] = str(policy_name)
+        if telemetry is not None:
+            t["telemetry"] = dict(telemetry)
+        return t
+
+    def save_transcript(
+        self,
+        env_index: int,
+        path: str | os.PathLike[str],
+        *,
+        policy_name: str | None = None,
+        telemetry: Mapping[str, Any] | None = None,
+    ) -> Path:
+        from .replay import save_transcript as _save
+
+        return _save(self.transcript(env_index, policy_name=policy_name, telemetry=telemetry), path)
 
     def describe(self) -> dict[str, Any]:
         return {

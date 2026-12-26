@@ -357,6 +357,7 @@ REASONS = (
     "goal_reached",
     "time_limit",
     "fault",
+    "no_damage",
 )
 REASON_NONE = 0
 REASON_DEATH = 1
@@ -366,6 +367,7 @@ REASON_TRIFORCE = 4
 REASON_GOAL_REACHED = 5
 REASON_TIME_LIMIT = 6
 REASON_FAULT = 7
+REASON_NO_DAMAGE = 8
 
 # ---------------------------------------------------------------------------
 # Stable synthetic sprite IDs for weapons & pickups inside zobs_v1 pools

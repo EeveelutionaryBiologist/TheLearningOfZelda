@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The Learning of Zelda — Replay Viewer</title>
+  <link rel="stylesheet" href="/viewer.css">
+</head>
+<body>
+  <header id="bar">
+    <select id="pick" title="Select recorded transcript">
+      <option value="">Select recording…</option>
+    </select>
+    <label class="button" title="Open a local transcript .json file">
+      Open… <input id="file" type="file" accept=".json,application/json" hidden>
+    </label>
+    <span id="title" class="mono">No recording loaded</span>
+    <span id="badge" class="badge" hidden></span>
+    <label id="overlay-wrap" class="toggle-chip" hidden title="Draw Cortex Intent target overlay on the NES screen">
+      <input id="intent-overlay" type="checkbox" checked> Intent overlay
+    </label>
+    <button id="toggle-trace" class="on" hidden title="Toggle Cortex & Hippocampus observability pane">Trace</button>
+  </header>
+
+  <div id="workspace">
+    <main id="stage">
+      <canvas id="game" width="256" height="240"></canvas>
+      <div id="drop" class="overlay">
+        <div>
+          <p><strong>The Learning of Zelda — Replay Viewer</strong></p>
+          <p>Choose a transcript from the dropdown or drop a <code>.json</code> replay file here.</p>
+        </div>
+      </div>
+    </main>
+
+    <aside id="trace-pane" hidden>
+      <div id="arch-box">
+        <div class="arch-nodes">
+          <div id="node-cortex" class="arch-node">
+            <div class="arch-led"></div>
+            <div class="arch-name">CORTEX</div>
+            <div id="sub-cortex" class="arch-sub mono">idle</div>
+          </div>
+          <span class="arch-arrow">⇄</span>
+          <div id="node-hip" class="arch-node">
+            <div class="arch-led"></div>
+            <div class="arch-name">HIPPOCAMPUS</div>
+            <div id="sub-hip" class="arch-sub mono">OW (7,7)</div>
+          </div>
+          <span class="arch-arrow">→</span>
+          <div id="node-cereb" class="arch-node">
+            <div class="arch-led"></div>
+            <div class="arch-name">CEREBELLUM</div>
+            <div id="sub-cereb" class="arch-sub mono">COMBAT</div>
+          </div>
+        </div>
+        <div id="active-intent" class="mono">COMBAT · reactive control</div>
+      </div>
+
+      <div id="trace-filters">
+        <button class="pill active" data-filter="all">All</button>
+        <button class="pill" data-filter="cortex">Cortex</button>
+        <button class="pill" data-filter="hippocampus">Memory</button>
+        <span id="trace-count" class="mono">0 / 0</span>
+      </div>
+
+      <div id="trace-feed"></div>
+    </aside>
+  </div>
+
+  <section id="controls">
+    <div class="row">
+      <button id="restart" title="Restart (Home)" disabled>⏮</button>
+      <button id="back" title="Back 1 decision (Shift+Left)" disabled>⏪</button>
+      <button id="play" title="Play / Pause (Space)" disabled>▶</button>
+      <button id="frame" title="Step +1 frame (Right)" disabled>+1f</button>
+      <button id="decision" title="Step +1 decision (Shift+Right)" disabled>+1d</button>
+      <select id="speed" title="Playback speed ([ / ])">
+        <option value="0.25">0.25×</option>
+        <option value="0.5">0.5×</option>
+        <option value="1" selected>1×</option>
+        <option value="2">2×</option>
+        <option value="4">4×</option>
+        <option value="8">8×</option>
+      </select>
+      <button id="mute" title="Toggle NES APU audio (M)" disabled>🔊</button>
+      <input id="volume" type="range" min="0" max="1" step="0.05" value="0.6" title="Audio volume" disabled>
+      <span id="clock" class="mono">0:00.00 / 0:00.00</span>
+      <div id="keys" aria-label="NES controller state"></div>
+    </div>
+    <input id="seek" type="range" min="0" max="0" value="0" disabled>
+    <div class="row small mono">
+      <span id="pos">frame 0 / 0</span>
+      <span id="state"></span>
+      <span id="note"></span>
+    </div>
+  </section>
+
+  <details id="details">
+    <summary>Transcript &amp; Telemetry Metadata</summary>
+    <pre id="meta" class="mono">{}</pre>
+  </details>
+
+  <script src="/viewer.js"></script>
+</body>
+</html>

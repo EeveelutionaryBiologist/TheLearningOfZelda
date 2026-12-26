@@ -793,6 +793,7 @@ class PrivilegedTracker:
     def reset_state(self) -> None:
         self._loc: tuple[int, int, bool] = (0, 0, False)
         self._init_eff_hp: float = 0.0
+        self._cum_damage_dealt: float = 0.0
         self._prev_eff_hp: float = 0.0
         self._prev_living: int = 0
         self._prev_slots: dict[int, int] = {}
@@ -882,11 +883,16 @@ class PrivilegedTracker:
             # Re-latch room HP baseline on room transition (prevents -30 potential cliff!)
             self._loc = loc
             self._init_eff_hp = eff_hp
+            self._cum_damage_dealt = 0.0
             self._bomb_blast_active = [False, False]
             self._bomb_blast_dealt = [0.0, 0.0]
         else:
             if eff_hp < self._prev_eff_hp:
                 damage_dealt = self._prev_eff_hp - eff_hp
+                self._cum_damage_dealt += damage_dealt
+            # Ratchet initial effective HP as spawn clouds materialize into full NES ObjHealth
+            # (e.g., Darknuts 3->12, Aquamentus 1->6, Manhandla 1->16) without losing prior damage credit.
+            self._init_eff_hp = max(self._init_eff_hp, eff_hp + self._cum_damage_dealt)
             for prev_slot, prev_id in self._prev_slots.items():
                 if prev_slot not in slots:
                     kills += 1
