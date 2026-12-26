@@ -1,6 +1,6 @@
 # The Learning of Zelda (`loz_harness`)
 
-Vision-parity 15 Hz RL harness for *The Legend of Zelda* (NES) built over `triforce._native.Game` (zero Rust edits), designed for the `Cerebellum` / `Cortex` / `Hippocampus` two-layer architecture from `TrainingOfTheAgent`.
+Vision-parity 15 Hz RL harness for *The Legend of Zelda* (NES) built over `triforce._native.Game` (zero Rust edits), designed for the `Cerebellum` / `Cortex` / `Hippocampus` two-layer architecture from [TrainingOfTheAgent](https://github.com/EeveelutionaryBiologist/TrainingOfTheAgent).
 
 ## Prerequisites
 
