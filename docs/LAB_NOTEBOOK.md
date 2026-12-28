@@ -609,3 +609,7 @@ Baseline `stage1a_multi_intent_v1_zobs_v1.pt` scored `78.0%` on `l2_l3_combat` (
 - `recordings/l2_l3_darknut8_win.json` (`3_69n_0`, 8 Red Darknuts clear, **0 dmg**, 2 whiffs, `3.80 s`, `sig=06e49502430c9518`)
 - `recordings/l2_l3_goriya5_win.json` (`2_5es_2`, `3/10` HP Wood Sword, 5 Red Goriyas clear, **0 dmg**, **0 whiffs**, `5.47 s`, `sig=0c3670f69ce89cef`)
 - `recordings/l2_l3_bubble_zol_win.json` (`3_49s_0`, Keese + Zols + Bubbles clear, **0 dmg**, **0 Bubble touches**, 1 whiff, `3.07 s`, `sig=62ccd81187557749`)
+
+### Cortex Design Note (From On-Rails Replay Review)
+
+- **Mid-combat tactical pickup interrupts (Clock / Stopwatch, Hearts, Fairies, Bombs):** Waiting until `room_clear` to collect drops wastes **Clock (`0x21`)** (which freezes all remaining enemies in the current room) and lets mid-fight **Hearts (`0x22`)**, **Fairies (`0x23`)**, and **Bomb drops (`0x00`)** despawn (~8.5 s NES lifetime). Because `zobs_v1["pickups"]` already exposes dropped items with exact `sprite_id = 0x80 + item_id` and `(abs_x, abs_y)` and `ControlNet` already scores `96.4%` on `nav_goto_contested`, **Cortex** should issue a brief `GOTO_POINT(px, py)` interrupt during `COMBAT` for high-priority drops (Clock when `≥ 2` enemies remain; Fairy/Heart when hurt or 1–2 half-hearts from Sword Beams; Bombs when below reserve) and immediately resume `COMBAT` once collected or despawned.
