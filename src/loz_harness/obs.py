@@ -26,6 +26,7 @@ from .constants import (
     ADDR_CAVE_FLAGS,
     ADDR_CAVE_ITEM_IDS,
     ADDR_CAVE_PRICES,
+    ADDR_DODONGO_BOMB_HITS,
     ADDR_HAS_USED_CANDLE,
     ADDR_HEARTS_AND_CONTAINERS,
     ADDR_INV_ARROWS,
@@ -57,6 +58,7 @@ from .constants import (
     ADDR_OBJ_INVINCIBILITY,
     ADDR_OBJ_METASTATE,
     ADDR_OBJ_STATUS,
+    ADDR_OBJ_STUN_TIMER,
     ADDR_OBJ_X,
     ADDR_OBJ_Y,
     ADDR_PARTIAL_HEARTS,
@@ -69,6 +71,8 @@ from .constants import (
     ADDR_TREASURE_X,
     ADDR_TREASURE_Y,
     B_SLOT_TO_INDEX,
+    ENEMY_DODONGO,
+    ENEMY_DODONGO2,
     ENEMY_FEATURES,
     ENEMY_MANHANDLA,
     ENEMY_ZOL,
@@ -799,6 +803,16 @@ def compute_effective_enemy_hp(ram: np.ndarray) -> tuple[float, int, dict[int, i
         raw_hp = int(ram[ADDR_OBJ_HEALTH + slot]) >> 4
         if obj_id == ENEMY_ZOL:
             total_hp += 3.0
+        elif obj_id in (ENEMY_DODONGO, ENEMY_DODONGO2):
+            # Dodongo's ObjHealth stays 0xF0 even after swallowing Bomb #1; track $437 bomb hits & stun timer.
+            bomb_hits = int(ram[ADDR_DODONGO_BOMB_HITS + slot])
+            stunned = int(ram[ADDR_OBJ_STUN_TIMER + slot]) > 0
+            if bomb_hits >= 2:
+                total_hp += 0.5
+            elif bomb_hits == 1 or stunned:
+                total_hp += 1.0
+            else:
+                total_hp += 2.0
         else:
             total_hp += float(max(1, raw_hp))
 

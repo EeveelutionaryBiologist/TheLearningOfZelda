@@ -546,3 +546,66 @@ Evaluated `stage1a_multi_intent_v1/checkpoints/best.pt` live from **console powe
 - **Result:** **5 / 10 (50%) complete unbroken Goal 1 clears** (start → Triforce → back to `0:0x77`, median **143.8 s** / fastest **132.9 s**); **8 / 10 (80%) reached Aquamentus (`1:0x35`)**; **6 / 10 (60%) beat Aquamentus and entered the Triforce room (`1:0x36`)**.
 - **Verified full-run replay (`recordings/`):**
   - `recordings/stage1a_on_rails_goal1_full_run.json` (`seed = 0`, `2,140` decisions, `141.8 s`, finishes back at `0:0x77` with **`8/8` full HP**, `verify: ok = True`, `sig = 98ae0d5f877aa6f5`, playable with live NES APU audio via `loz-harness view recordings/`).
+
+---
+
+## Entry 13 — 2026-12-28: Level 2 & Level 3 Combat Mastery (Dodongo, Manhandla, 8-Darknuts, Moldorm & Retention)
+
+### Harness Upgrades & Verified L2/L3 Roster (`18` Rooms Across `7` Archetypes)
+
+- **Dodongo `$437` Bomb-Hit & `$3D` Stun Effective-HP Tracking (`constants.py`, `obs.py`):**
+  - Live RAM audit of `2_0es_0` (Level 2 Boss Dodongo, `0x32`) revealed that `ObjHealth` (`$485`) remains `0xF0` even after swallowing Bomb #1; NES tracks swallowed bombs in `Dodongo_ObjBombHits` (`$437`) and bomb-smoke stun in `ObjStunTimer` (`$3D`).
+  - Added privileged effective-HP telescoping for Dodongo (`2.0 → 1.0` on Bomb #1 swallowed or smoke-stun → `0.5` on Bomb #2 doomed → `0.0` dead; strictly privileged, zero `zobs_v1` leakage).
+- **Replay Verification Polish (`replay.py`):** Updated `replay_transcript` / `verify` to pass `intent` and `prev_loc` into `_evaluate_end`, bringing `nav_l1` `goal_reached` replays to **100% `verify: ok = True`** (`64/64` eval replays verified across all 4 suites, `0` menu frames).
+- **Tasks (`scenario.py`, `task.py`):**
+  - `L2L3CombatTask` (`l2_l3_combat`, `seed = 40000`): all 18 verified Level 2 & Level 3 combat rooms across 7 archetypes (`L2_rope`, `L2_goriya5`, `L2_moldorm`, `L2_dodongo`, `L3_zol_keese_trap_bubble`, `L3_darknut`, `L3_manhandla`), mixing realistic Level 2 gear (`60%` Wood / `40%` White Sword, `4–5` containers) and partially upgraded Level 3 gear (`70%` White Sword + `5–6` containers, `15%` White Sword + `4` containers, `15%` Wood Sword stress mix; always `75%` sub-full HP).
+  - Isolated boss probes `DodongoTask` (`stage0a_dodongo`) and `ManhandlaTask` (`stage0a_manhandla`: `50%` Combat Bombs / `50%` pure White Sword melee), plus joint `L2L3FocusTask` (`l2_l3_focus`: `65%` `l2_l3_combat` + `20%` `l1_combat` + `15%` `nav_l1` with adaptive `ProbabilisticSelector`).
+  - Verified **42 / 42** unit & live emulator tests passing (`5.99 s`).
+
+### Stage 1: Isolated Boss Unlocks (`dodongo_probe_v1` & `manhandla_probe_v1`)
+
+Baseline `stage1a_multi_intent_v1_zobs_v1.pt` scored `78.0%` on `l2_l3_combat` (`n = 200`), with only two bottlenecks: `L2_dodongo` (`4.2%`) and `L3_manhandla` (`30.0%`).
+
+- **`dodongo_probe_v1` (`1.5M` dec, 6m 39s, warm-started from `stage1a_multi_intent_v1_zobs_v1.pt`):**
+  - `stage0a_dodongo` (`n = 200`, `seed = 40000`): **`99.5%` win (`199/200`)**, **`84.0%` hitless**, **`0.42` ½♥**, `0.0%` exit, `0` faults.
+- **`manhandla_probe_v1` (`1.5M` dec, 6m 55s, warm-started from `dodongo_probe_v1/best.pt`):**
+  - `stage0a_manhandla` (`u0100`, `best.pt`): **`85.0%` win** (`manhandla_bomb = 93%`, `manhandla_sword = 72%`), while retaining `82.4%` on Dodongo.
+
+### Stage 2: Long Joint Mastery Run (`runs/train/l2_l3_mastery_v1`, 11.92M Decisions, 58m 15s)
+
+- **Config:** `l2_l3_focus --adaptive`, warm-started from `manhandla_probe_v1/checkpoints/best.pt`, `v2b-firm` M30-safe rewards, `lr: 2.5e-4 → 2e-5`, `ent_coef: 0.012 → 0.003`, `838` updates, `112` envs / `14` workers, **0 faults**, **0 menu frames**, `explained_var = +0.95`.
+- **Archived Milestone Checkpoint:** **`checkpoints/l2_l3_combat_v1_zobs_v1.pt`** (`u0838`, `3.26 MB` weights-only, beat `u0700` on 3 of 4 suites at apples-to-apples `n = 400`: `93.15%` vs `92.80%` 4-suite mean).
+
+#### 4-Suite Stationary Evaluation (`n = 400` each = `1,600` episodes, disjoint seeds `10000 / 20000 / 30000 / 40000`)
+
+| Suite | Before (`stage1a_multi_intent_v1`) | **`l2_l3_combat_v1` (`u0838`, `n=400`)** | Hitless | Mean Dmg In (½♥) | Exit | Whiffs | Faults |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`l2_l3_combat` (`seed=40000`)** | 78.0% | **95.5%** | **63.0%** | **0.97** *(−60%!)* | **0.0%** | **2.9** | 0 |
+| **`goal0` (`seed=10000`)** | 85.5% | **87.8%** *(new high!)* | **59.5%** | **0.80** | 2.2% | **3.0** | 0 |
+| **`l1_combat` (`seed=20000`)** | 97.0% | **93.8%** | **74.0%** | **0.37** | 0.2% | 3.8 | 0 |
+| **`nav_l1` (`seed=30000`)** | 95.5% | **95.5%** *(0 regression!)* | **81.8%** | **0.26** | **0.0%** | **0.3** | 0 |
+
+#### Detailed Level 2 & Level 3 Breakdown (`l2_l3_combat`, `u0838`, `n = 400`, `seed = 40000`)
+
+| Archetype / Room Group | `n` | Win | Hitless | Death | Mean Dmg In (½♥) | Mean Whiffs | Median Win |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **L2 Dodongo (`2_0e`)** | 46 | **100.0%** | **87.0%** | 0.0% | **0.39** | 4.0 | 5.63 s |
+| **L2 5-Red Goriyas (`2_5e`, `2_1e`)** | 53 | **100.0%** | **52.8%** | 0.0% | **0.81** | 3.3 | 6.47 s |
+| **L2 Moldorm (`2_3e`)** | 54 | **100.0%** | **72.2%** | 0.0% | **0.39** | 3.3 | 7.00 s |
+| **L2 Ropes (`2_6e`, `2_4e`, `2_7e`, `2_2e`)** | 41 | **100.0%** | **68.3%** | 0.0% | **0.32** | 0.9 | 3.60 s |
+| **L3 Zols/Keese/Traps/Bubbles (`3_7b..3_49`)** | 60 | **100.0%** | **81.7%** | 0.0% | **0.30** | 2.0 | 3.93 s |
+| **L3 Red Darknuts (`3_5b/c`, `3_59`, `3_69`)** | 88 | **95.5%** | **61.4%** | 3.4% | **1.20** | 3.7 | 8.33 s |
+| ↳ `red_darknut_3` / `red_darknut_5` / `red_darknut_8` | 40 / 18 / 30 | **97.5% / 100.0% / 90.0%** | **72.5% / 72.2% / 40.0%** | 2.5% / 0% / 6.7% | **0.78 / 0.67 / 2.10** | 2.4 / 3.6 / 5.7 | — |
+| **L3 Manhandla (`3_4d`, 50% Bomb / 50% Sword)** | 58 | **75.9%** | **24.1%** | 24.1% | **2.95** | 2.2 | 5.10 s |
+| ↳ `stage0a_manhandla` split (`n=200`): **Bomb / Pure Sword** | 115 / 85 | **93.0% / 81.2%** | **40.0% / 4.7%** | 7.0% / 18.8% | **2.06 / 4.98** | — | 3.67 s / 11.07 s |
+
+- **`goal0` retention highlights (`n = 400`):** `B0 = 96.0%`, `B1 = 87.5%`, `B2 = 72.1%`, **`B3 (Darknuts) = 95.3%` (`73.3%` hitless, `0.81` ½♥!)**, **`B4 (Bosses/Spec) = 93.0%` (`56.3%` hitless, `0.96` ½♥!)**.
+
+### Verified Showcase Replays (`recordings/`, all `verify: ok = True`, `0` menu frames, ALL HITLESS!)
+
+- `recordings/l2_l3_dodongo_bomb_win.json` (`2_0es_0`, `5/8` HP, Dodongo bomb kill, **0 dmg**, 1 whiff, `2.07 s`, `sig=898f8120633587b7`)
+- `recordings/l2_l3_manhandla_bomb_win.json` (`3_4dw_2`, `6/12` HP, Manhandla bomb burst, **0 dmg**, **0 whiffs**, `1.27 s`, `sig=836da0d61a4c4c28`)
+- `recordings/l2_l3_moldorm_win.json` (`2_3es_0`, `6/10` HP Wood Sword, Moldorm clear, **0 dmg**, 2 whiffs, `6.13 s`, `sig=feb1d5dff01c734a`)
+- `recordings/l2_l3_darknut8_win.json` (`3_69n_0`, 8 Red Darknuts clear, **0 dmg**, 2 whiffs, `3.80 s`, `sig=06e49502430c9518`)
+- `recordings/l2_l3_goriya5_win.json` (`2_5es_2`, `3/10` HP Wood Sword, 5 Red Goriyas clear, **0 dmg**, **0 whiffs**, `5.47 s`, `sig=0c3670f69ce89cef`)
+- `recordings/l2_l3_bubble_zol_win.json` (`3_49s_0`, Keese + Zols + Bubbles clear, **0 dmg**, **0 Bubble touches**, 1 whiff, `3.07 s`, `sig=62ccd81187557749`)

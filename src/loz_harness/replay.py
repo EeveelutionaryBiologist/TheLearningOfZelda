@@ -372,7 +372,7 @@ def replay_transcript(
         if on_frame is not None:
             on_frame(rgb, meta)
 
-    sess.reset(
+    init_out = sess.reset(
         state=sc.state,
         power_on=sc.power_on,
         boot_delay=sc.boot_delay,
@@ -383,6 +383,8 @@ def replay_transcript(
         seed=seed,
         intent=sc.initial_intent,
     )
+    pr0 = init_out.privileged.probe
+    prev_loc = (int(pr0[10]), int(pr0[11]), int(pr0[12]))
     start_state_bytes = sess.game.save_state()
     init_ram = sess.game.ram()
     init_rgb = sess.game.screen() if render else None
@@ -397,7 +399,15 @@ def replay_transcript(
             intent=sc.initial_intent,
             frame_hook=_hook if (render or on_frame is not None) else None,
         )
-        term, trunc, reason_idx = _evaluate_end(out, sc, sess.episode_decisions)
+        term, trunc, reason_idx = _evaluate_end(
+            out,
+            sc,
+            sess.episode_decisions,
+            intent=sc.initial_intent,
+            prev_loc=prev_loc,
+        )
+        pr = out.privileged.probe
+        prev_loc = (int(pr[10]), int(pr[11]), int(pr[12]))
         if term or trunc:
             last_reason = REASONS[reason_idx]
             break

@@ -21,11 +21,13 @@ from .obs import EVENT_NAMES, PROBE_NAMES
 from .scenario import (
     GOAL0_BUCKETS,
     L1_COMBAT_BUCKETS,
+    L2_L3_COMBAT_BUCKETS,
     Scenario,
     discover_states_for_prefix,
     goal0_sanity_scenario,
     sample_goal0_loadout,
     sample_l1_combat_loadout,
+    sample_l2_l3_combat_loadout,
 )
 
 
@@ -1193,6 +1195,242 @@ class MultiIntentL1Task(CombatTaskBase):
         return base
 
 
+class DodongoTask(CombatTaskBase):
+    """Isolated Level 2 Boss (`2_0es`) Dodongo bomb-feeding / smoke-stun probe."""
+
+    name = "stage0a_dodongo"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        name: str = "stage0a_dodongo",
+        container_choices: tuple[int, ...] = (4, 5),
+        min_hp_half: int = 4,
+        full_hp_prob: float = 0.25,
+        max_decisions: int = 450,
+        no_damage_decisions: int = 240,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.name = str(name)
+        self.states = tuple(discover_states_for_prefix("2_0e") or ("2_0es_0",))
+        self.container_choices = tuple(int(c) for c in container_choices)
+        self.min_hp_half = int(min_hp_half)
+        self.full_hp_prob = float(full_hp_prob)
+        self.max_decisions = int(max_decisions)
+        self.no_damage_decisions = int(no_damage_decisions)
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        st_name = self.states[int(rng.integers(0, len(self.states)))]
+        max_c = self.container_choices[int(rng.integers(0, len(self.container_choices)))]
+        max_half = 2 * max_c
+        hp_half = max_half if rng.random() < self.full_hp_prob else int(rng.integers(min(self.min_hp_half, max_half - 1), max_half))
+        sword_tier = 1 if rng.random() < 0.60 else 2
+        return Scenario(
+            name=f"{self.name}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides={"sword": sword_tier, "bombs": 8, "bomb_max": 8, "regular_boomerang": 0, "magic_boomerang": 0},
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "room_clear", "exited_room"),
+            initial_intent=Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb"),
+            archetype="dodongo_bomb",
+            primary_enemy="dodongo",
+        )
+
+
+class ManhandlaTask(CombatTaskBase):
+    """Isolated Level 3 Boss (`3_4dw`) Manhandla probe (50% Combat Bombs / 50% White Sword melee)."""
+
+    name = "stage0a_manhandla"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        name: str = "stage0a_manhandla",
+        weapon_mode: str = "mixed",
+        container_choices: tuple[int, ...] = (5, 6),
+        min_hp_half: int = 5,
+        full_hp_prob: float = 0.25,
+        max_decisions: int = 450,
+        no_damage_decisions: int = 240,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.name = str(name)
+        self.states = tuple(discover_states_for_prefix("3_4d") or ("3_4dw_0",))
+        self.weapon_mode = weapon_mode.strip().lower()
+        self.num_archetypes = 2 if self.weapon_mode == "mixed" else 1
+        self.container_choices = tuple(int(c) for c in container_choices)
+        self.min_hp_half = int(min_hp_half)
+        self.full_hp_prob = float(full_hp_prob)
+        self.max_decisions = int(max_decisions)
+        self.no_damage_decisions = int(no_damage_decisions)
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        st_name = self.states[int(rng.integers(0, len(self.states)))]
+        max_c = self.container_choices[int(rng.integers(0, len(self.container_choices)))]
+        max_half = 2 * max_c
+        hp_half = max_half if rng.random() < self.full_hp_prob else int(rng.integers(min(self.min_hp_half, max_half - 1), max_half))
+        mode = self.weapon_mode if self.weapon_mode != "mixed" else ("bomb" if rng.random() < 0.50 else "sword")
+        if mode == "bomb":
+            overrides = {"sword": 2, "bombs": 8, "bomb_max": 8, "regular_boomerang": 0, "magic_boomerang": 0}
+            intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+        else:
+            overrides = {"sword": 2, "bombs": 0, "bomb_max": 8, "regular_boomerang": 0, "magic_boomerang": 0}
+            intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+        return Scenario(
+            name=f"{self.name}:{mode}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "room_clear", "exited_room"),
+            initial_intent=intent,
+            archetype=f"manhandla_{mode}",
+            primary_enemy=f"manhandla_{mode}",
+        )
+
+
+class L2L3CombatTask(Goal0CombatTask):
+    """Complete Level 2 & Level 3 combat suite (18 rooms across 7 archetypes) with partial L3 gear upgrades."""
+
+    name = "l2_l3_combat"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        max_decisions: int = 600,
+        no_damage_decisions: int = 300,
+        adaptive: bool = False,
+    ) -> None:
+        super().__init__(
+            reward_cfg=reward_cfg,
+            gamma=gamma,
+            states_dir=states_dir,
+            buckets=L2_L3_COMBAT_BUCKETS,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+        )
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        if self.selector is not None:
+            rkey = self.selector.next(rng)
+            bname, enemy_label, discovered = self._rooms[rkey]
+            st_name = discovered[int(rng.integers(0, len(discovered)))]
+        else:
+            b_idx = int(rng.choice(len(self._resolved), p=self._probs))
+            bname, _, states = self._resolved[b_idx]
+            st_name, enemy_label = states[int(rng.integers(0, len(states)))]
+        hp_half, max_c, overrides, init_intent = sample_l2_l3_combat_loadout(
+            rng,
+            archetype=bname,
+            state_name=st_name,
+        )
+        return Scenario(
+            name=f"{bname}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "room_clear", "exited_room"),
+            initial_intent=init_intent,
+            archetype=bname,
+            primary_enemy=enemy_label,
+        )
+
+
+class L2L3FocusTask(CombatTaskBase):
+    """Joint L2/L3 mastery + L1 & navigation retention: 65% l2_l3_combat + 20% l1_combat + 15% nav_l1."""
+
+    name = "l2_l3_focus"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        l23_weight: float = 0.65,
+        l1_weight: float = 0.20,
+        nav_weight: float = 0.15,
+        max_decisions: int = 600,
+        nav_max_decisions: int = 240,
+        no_damage_decisions: int = 300,
+        adaptive: bool = False,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.adaptive = bool(adaptive)
+        self.l23_task = L2L3CombatTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+        )
+        self.l1_task = L1CombatTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+            allow_4_containers=True,
+        )
+        self.nav_task = NavL1Task(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=nav_max_decisions,
+            no_damage_decisions=0,
+            adaptive=adaptive,
+        )
+        w = np.array([float(l23_weight), float(l1_weight), float(nav_weight)], dtype=np.float64)
+        self._mix_probs = w / w.sum()
+        self._subtasks = (self.l23_task, self.l1_task, self.nav_task)
+        self.num_archetypes = (
+            len(self.l23_task._resolved) + len(self.l1_task._resolved) + len(self.nav_task._resolved)
+        )
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        idx = int(rng.choice(3, p=self._mix_probs))
+        return self._subtasks[idx].scenario(rng, env_index, episode_index)
+
+    def on_episode_end(self, episode: EpisodeResult) -> None:
+        arch = str(episode.scenario.get("archetype", ""))
+        if arch.startswith(("L2_", "L3_")):
+            self.l23_task.on_episode_end(episode)
+        elif arch.startswith("L1_"):
+            self.l1_task.on_episode_end(episode)
+        elif arch.startswith("nav_"):
+            self.nav_task.on_episode_end(episode)
+
+    def describe(self) -> dict[str, Any]:
+        base = super().describe()
+        base.update({
+            "adaptive": self.adaptive,
+            "mix_probs": [round(float(x), 3) for x in self._mix_probs],
+            "l23_rooms": len(self.l23_task._rooms),
+            "l1_rooms": len(self.l1_task._rooms),
+            "nav_rooms": len(self.nav_task._rooms),
+        })
+        return base
+
+
 def make_task(
     name: str,
     *,
@@ -1274,6 +1512,18 @@ def make_task(
             reward_cfg=reward_cfg,
             **kwargs,
         )
+    if key in ("stage0a_dodongo", "dodongo"):
+        return DodongoTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("stage0a_dodongo_unlock", "dodongo_unlock"):
+        defaults = {"name": "stage0a_dodongo_unlock", "container_choices": (6,), "min_hp_half": 9, "full_hp_prob": 0.20}
+        defaults.update(kwargs)
+        return DodongoTask(reward_cfg=reward_cfg, **defaults)
+    if key in ("stage0a_manhandla", "manhandla"):
+        return ManhandlaTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("l2_l3_combat", "l2_l3"):
+        return L2L3CombatTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("l2_l3_focus",):
+        return L2L3FocusTask(reward_cfg=reward_cfg, **kwargs)
     if key in ("l1_combat", "l1"):
         return L1CombatTask(reward_cfg=reward_cfg, **kwargs)
     if key in ("goal0_l1_focus", "l1_focus"):

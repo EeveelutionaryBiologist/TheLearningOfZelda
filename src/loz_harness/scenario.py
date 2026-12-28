@@ -231,6 +231,8 @@ def sample_l1_combat_loadout(
     return health_half, max_containers, overrides, intent
 
 
+
+
 def discover_states_for_prefix(prefix: str, states_dir: Path | None = None) -> list[str]:
     """Return sorted ``.state`` stem names matching ``<prefix>*`` (excluding cave states unless asked)."""
     sdir = states_dir if states_dir is not None else find_states_dir()
@@ -303,6 +305,145 @@ def sample_goal0_loadout(
         overrides["regular_boomerang"] = 0
         overrides["bombs"] = int(rng.integers(2, 7))
         intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+
+    return health_half, max_containers, overrides, intent
+
+
+# ---------------------------------------------------------------------------
+# Verified Level 2 & Level 3 Combat Roster (18 combat rooms across 7 archetypes)
+# ---------------------------------------------------------------------------
+L2_L3_COMBAT_BUCKETS: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {
+    "L2_rope": (
+        0.10,
+        (
+            ("2_6e", "rope_3"),
+            ("2_7e", "rope_5"),
+            ("2_4e", "rope_5"),
+            ("2_2e", "rope_8"),
+        ),
+    ),
+    "L2_goriya5": (
+        0.12,
+        (
+            ("2_5e", "red_goriya_5"),
+            ("2_1e", "red_goriya_5"),
+        ),
+    ),
+    "L2_moldorm": (
+        0.12,
+        (
+            ("2_3e", "moldorm"),
+        ),
+    ),
+    "L2_dodongo": (
+        0.12,
+        (
+            ("2_0e", "dodongo"),
+        ),
+    ),
+    "L3_zol_keese_trap_bubble": (
+        0.14,
+        (
+            ("3_7b", "zol_6"),
+            ("3_6b", "zol_5"),
+            ("3_4c", "zol_trap"),
+            ("3_5a", "blue_keese_trap"),
+            ("3_49", "keese_zol_bubble"),
+        ),
+    ),
+    "L3_darknut": (
+        0.24,
+        (
+            ("3_5b", "red_darknut_3"),
+            ("3_5c", "red_darknut_3"),
+            ("3_59", "red_darknut_5"),
+            ("3_69", "red_darknut_8"),
+        ),
+    ),
+    "L3_manhandla": (
+        0.16,
+        (
+            ("3_4d", "manhandla"),
+        ),
+    ),
+}
+
+
+def sample_l2_l3_combat_loadout(
+    rng: np.random.Generator,
+    *,
+    archetype: str,
+    state_name: str,
+) -> tuple[int, int, dict[str, int], Intent]:
+    """Sample Level 2 & Level 3 progression loadouts with partial gear upgrades for Level 3.
+
+    - Level 2 (`2_*`): 60% Wood Sword / 40% White Sword, 4-5 heart containers, 75% sub-full HP.
+      `L2_dodongo` always carries Combat Bombs (Dodongo is immune to non-bomb weapons).
+    - Level 3 (`3_*`): 70% upgraded L3 gear (White Sword + 5-6 containers), 15% lower-HP White Sword
+      (4 containers), 15% Wood Sword stress test (5-6 containers); always 75% sub-full HP.
+      `L3_manhandla`: 50% Combat Bombs / 50% pure sword.
+      `L3_darknut`: 65% pure sword flanking / 15% Boomerang / 20% Combat Bombs.
+    """
+    is_l3 = state_name.startswith("3_") or archetype.startswith("L3_")
+    if is_l3:
+        ug = float(rng.random())
+        if ug < 0.70:
+            sword_tier = 2
+            max_containers = 5 if rng.random() < 0.45 else 6
+        elif ug < 0.85:
+            sword_tier = 2
+            max_containers = 4
+        else:
+            sword_tier = 1
+            max_containers = 5 if rng.random() < 0.50 else 6
+    else:
+        sword_tier = 1 if rng.random() < 0.60 else 2
+        max_containers = 4 if rng.random() < 0.55 else 5
+
+    max_half = 2 * max_containers
+    if rng.random() < 0.25:
+        health_half = max_half
+    else:
+        lo = 4 if (is_l3 and max_containers >= 5) else 3
+        health_half = int(rng.integers(lo, max_half))
+
+    overrides: dict[str, int] = {
+        "sword": sword_tier,
+        "magic_boomerang": 0,
+        "bomb_max": 8,
+    }
+    if archetype == "L2_dodongo":
+        overrides.update({"bombs": 8, "regular_boomerang": 0})
+        intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+    elif archetype == "L3_manhandla":
+        if rng.random() < 0.50:
+            overrides.update({"bombs": int(rng.integers(5, 9)), "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+        else:
+            overrides.update({"bombs": 0, "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+    elif archetype == "L3_darknut":
+        uw = float(rng.random())
+        if uw < 0.65:
+            overrides.update({"bombs": 0, "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+        elif uw < 0.80:
+            overrides.update({"bombs": 0, "regular_boomerang": 1})
+            intent = Intent.combat(allow_b_item=True, allow_bombs=False, equip_b_item="boomerang")
+        else:
+            overrides.update({"bombs": int(rng.integers(3, 6)), "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+    else:
+        uw = float(rng.random())
+        if uw < 0.58:
+            overrides.update({"bombs": 0, "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+        elif uw < 0.83:
+            overrides.update({"bombs": 0, "regular_boomerang": 1})
+            intent = Intent.combat(allow_b_item=True, allow_bombs=False, equip_b_item="boomerang")
+        else:
+            overrides.update({"bombs": int(rng.integers(3, 7)), "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
 
     return health_half, max_containers, overrides, intent
 

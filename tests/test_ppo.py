@@ -372,3 +372,41 @@ def test_nav_l1_and_multi_intent_tasks_and_goal_reached() -> None:
     mi = make_task("multi_intent_l1", adaptive=True)
     modes = {mi.scenario(rng, 0, i).initial_intent.mode for i in range(60)}
     assert IntentMode.COMBAT in modes and IntentMode.GOTO_POINT in modes and IntentMode.EXIT_EDGE in modes
+
+
+def test_dodongo_effective_hp_and_l2_l3_tasks() -> None:
+    from loz_harness.constants import ADDR_DODONGO_BOMB_HITS, ADDR_OBJ_ID, ADDR_OBJ_STUN_TIMER, ENEMY_DODONGO2
+    from loz_harness.obs import compute_effective_enemy_hp
+
+    ram = np.zeros(0x2800, dtype=np.uint8)
+    ram[ADDR_OBJ_ID + 1] = ENEMY_DODONGO2
+    assert compute_effective_enemy_hp(ram)[0] == 2.0
+    ram[ADDR_DODONGO_BOMB_HITS + 1] = 1
+    assert compute_effective_enemy_hp(ram)[0] == 1.0
+    ram[ADDR_DODONGO_BOMB_HITS + 1] = 2
+    assert compute_effective_enemy_hp(ram)[0] == 0.5
+    ram[ADDR_DODONGO_BOMB_HITS + 1] = 0
+    ram[ADDR_OBJ_STUN_TIMER + 1] = 30
+    assert compute_effective_enemy_hp(ram)[0] == 1.0
+
+    l23 = make_task("l2_l3_combat", adaptive=True)
+    assert l23.selector is not None and len(l23._resolved) == 7
+    rng = np.random.default_rng(123)
+    seen = set()
+    l3_white = 0
+    l3_total = 0
+    for i in range(300):
+        sc = l23.scenario(rng, 0, i)
+        seen.add(sc.archetype)
+        if sc.archetype == "L2_dodongo":
+            assert sc.initial_intent.allow_bombs is True and sc.ram_overrides["bombs"] >= 4
+        if sc.archetype.startswith("L3_"):
+            l3_total += 1
+            if sc.ram_overrides["sword"] == 2:
+                l3_white += 1
+    assert len(seen) == 7
+    assert 0.70 <= (l3_white / max(1, l3_total)) <= 0.95
+
+    focus = make_task("l2_l3_focus", adaptive=True)
+    arches = {focus.scenario(rng, 0, i).archetype.split("_")[0] for i in range(120)}
+    assert {"L2", "L3", "L1", "nav"}.issubset(arches)
