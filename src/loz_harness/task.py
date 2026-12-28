@@ -7,14 +7,25 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .constants import REASONS
+from .constants import (
+    GAMEPLAY_START_Y,
+    GRID_COLS,
+    GRID_ROWS,
+    REASONS,
+    TILE_STAIRS_CAVE,
+    TILE_WALKABLE,
+)
+from .grid import compute_goal_grid
+from .intent import Intent
 from .obs import EVENT_NAMES, PROBE_NAMES
 from .scenario import (
     GOAL0_BUCKETS,
+    L1_COMBAT_BUCKETS,
     Scenario,
     discover_states_for_prefix,
     goal0_sanity_scenario,
     sample_goal0_loadout,
+    sample_l1_combat_loadout,
 )
 
 
@@ -29,12 +40,15 @@ class RewardConfig:
 
     gamma: float = 0.996
     hp_potential_scale: float = 3.0
+    nav_potential_scale: float = 4.0
     damage_taken_penalty: float = 0.55
     bubble_touch_penalty: float = 0.35
     bomb_wasted_penalty: float = 0.25
+    sword_whiff_penalty: float = 0.025
     step_penalty: float = 0.002
     clear_bonus: float = 4.0
     clear_hp_bonus: float = 2.0
+    hitless_bonus: float = 0.0
     exited_room_penalty: float = 6.5
     death_penalty: float = 4.5
     timeout_penalty: float = 5.5
@@ -42,6 +56,31 @@ class RewardConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def make_reward_config(preset: str = "v2", *, gamma: float = 0.996, **overrides: Any) -> RewardConfig:
+    """Build a named RewardConfig preset with optional field overrides."""
+    key = preset.strip().lower()
+    if key == "v2":
+        base: dict[str, Any] = {"gamma": float(gamma)}
+    elif key == "v3":
+        # Damage-disciplined reward preset preserving M30 failure-cost symmetry
+        base = {
+            "gamma": float(gamma),
+            "damage_taken_penalty": 0.85,
+            "clear_hp_bonus": 3.5,
+            "hitless_bonus": 1.0,
+            "exited_room_penalty": 8.0,
+            "death_penalty": 4.5,
+            "timeout_penalty": 7.5,
+            "no_damage_penalty": 7.5,
+        }
+    else:
+        raise ValueError(f"Unknown reward preset {preset!r}; expected 'v2' or 'v3'")
+    for k, v in overrides.items():
+        if v is not None:
+            base[k] = float(v)
+    return RewardConfig(**base)
 
 
 class ProbabilisticSelector:
@@ -259,34 +298,52 @@ class CombatTaskBase(Task):
         else:
             self.reward_cfg = RewardConfig()
         self._prev_phi: np.ndarray | None = None
+        self._ep_damage_taken: np.ndarray | None = None
 
     def reward(self, step: StepData) -> np.ndarray:
         rc = self.reward_cfg
         n = len(step.terminated)
         if self._prev_phi is None or len(self._prev_phi) != n:
             self._prev_phi = np.zeros(n, dtype=np.float32)
+        if self._ep_damage_taken is None or len(self._ep_damage_taken) != n:
+            self._ep_damage_taken = np.zeros(n, dtype=np.float32)
 
         eff_hp = step.probe.effective_enemy_hp
         init_hp = np.maximum(step.probe.initial_effective_hp, 1.0)
-        phi = np.clip(1.0 - eff_hp / init_hp, 0.0, 1.0).astype(np.float32)
+        phi_combat = np.clip(1.0 - eff_hp / init_hp, 0.0, 1.0).astype(np.float32)
+
+        has_nav = "nav_mode" in step.probe and "goal_val" in step.probe
+        if has_nav:
+            nav_mode = step.probe.nav_mode > 0.5
+            phi_nav = np.clip(step.probe.goal_val, 0.0, 1.0).astype(np.float32)
+            phi = np.where(nav_mode, phi_nav, phi_combat).astype(np.float32)
+            scale = np.where(nav_mode, rc.nav_potential_scale, rc.hp_potential_scale).astype(np.float32)
+        else:
+            phi = phi_combat
+            scale = np.float32(rc.hp_potential_scale)
 
         # Ng et al. potential shaping: scale * (gamma * phi(s') - phi(s))
-        r = (rc.hp_potential_scale * (rc.gamma * phi - self._prev_phi)).astype(np.float32)
+        r = (scale * (rc.gamma * phi - self._prev_phi)).astype(np.float32)
 
         # Zero out potential delta on reset or room exit
         no_shaping = step.reset | (step.events.exited_room > 0.5)
         r = np.where(no_shaping, 0.0, r)
 
-        # Damage, Bubble touch, wasted bomb, time pressure
+        # Damage, Bubble touch, wasted bomb, sword whiff, time pressure
+        ep_dmg = np.where(step.reset, 0.0, self._ep_damage_taken + step.events.damage_taken).astype(np.float32)
         r -= rc.damage_taken_penalty * step.events.damage_taken
         r -= rc.bubble_touch_penalty * step.events.bubble_touched
         r -= rc.bomb_wasted_penalty * step.events.bombs_wasted
+        r -= rc.sword_whiff_penalty * step.events.sword_whiffs
         r -= rc.step_penalty
 
         # Terminal bonuses / penalties
         hp_ratio = step.probe.health_half / np.maximum(step.probe.max_health_half, 1.0)
-        cleared = step.ended("room_clear")
+        cleared = step.ended("room_clear") | step.ended("goal_reached")
         r += np.where(cleared, rc.clear_bonus + rc.clear_hp_bonus * hp_ratio, 0.0)
+        if rc.hitless_bonus != 0.0:
+            hitless_clear = cleared & (ep_dmg <= 1e-6)
+            r += np.where(hitless_clear, rc.hitless_bonus, 0.0)
         r -= np.where(step.ended("exited_room"), rc.exited_room_penalty, 0.0)
         r -= np.where(step.ended("death"), rc.death_penalty, 0.0)
         if rc.timeout_penalty != 0.0:
@@ -295,11 +352,14 @@ class CombatTaskBase(Task):
             r -= np.where(step.ended("no_damage"), rc.no_damage_penalty, 0.0)
 
         r = np.where(step.reset, 0.0, r)
-        self._prev_phi = np.where(step.reset | step.terminated | step.truncated, 0.0, phi)
+        done = step.terminated | step.truncated
+        # Latch initial phi on reset (0.0 in COMBAT, initial goal_val in NAV) so step 1 has zero reset spike
+        self._prev_phi = np.where(done, 0.0, phi)
+        self._ep_damage_taken = np.where(step.reset | done, 0.0, ep_dmg)
         return r
 
     def success(self, episode: EpisodeResult) -> bool:
-        return episode.reason == "room_clear"
+        return episode.reason in ("room_clear", "goal_reached")
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -322,6 +382,8 @@ class Stage0aTask(CombatTaskBase):
         states: Sequence[str] = ("1_53s_0",),
         health_half: int | None = 4,
         max_containers: int = 3,
+        hp_half_range: tuple[int, int] | None = None,
+        full_hp_prob: float = 0.25,
         max_decisions: int = 450,
         no_damage_decisions: int = 0,
         ram_overrides: Mapping[str, int] | None = None,
@@ -335,6 +397,8 @@ class Stage0aTask(CombatTaskBase):
             raise ValueError("Stage0aTask requires at least one start state")
         self.health_half = health_half
         self.max_containers = int(max_containers)
+        self.hp_half_range = hp_half_range
+        self.full_hp_prob = float(full_hp_prob)
         self.max_decisions = int(max_decisions)
         self.no_damage_decisions = int(no_damage_decisions)
         self.ram_overrides = dict(
@@ -345,12 +409,31 @@ class Stage0aTask(CombatTaskBase):
 
     def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
         st_name = self.states[int(rng.integers(0, len(self.states)))]
-        if self.health_half is None:
-            hp_half, max_c, overrides = sample_goal0_loadout(rng)
+        if self.hp_half_range is not None:
+            max_c = self.max_containers
+            max_half = 2 * max_c
+            if rng.random() < self.full_hp_prob:
+                hp_half = max_half
+            else:
+                lo, hi = self.hp_half_range
+                hp_half = int(rng.integers(lo, hi + 1))
+            overrides = dict(self.ram_overrides)
+            init_intent = Intent.combat(allow_b_item=False, allow_bombs=False)
+        elif self.health_half is None:
+            hp_half, max_c, overrides, init_intent = sample_goal0_loadout(rng, state_name=st_name)
         else:
             hp_half = int(self.health_half)
             max_c = self.max_containers
             overrides = dict(self.ram_overrides)
+            init_intent = Intent.combat(allow_b_item=False, allow_bombs=False)
+        if st_name.startswith(("1_53", "1_63", "1_33")):
+            primary = "stalfos"
+        elif st_name.startswith(("3_5b", "3_5c", "3_59", "3_69")):
+            primary = "red_darknut"
+        elif st_name.startswith("1_35"):
+            primary = "aquamentus"
+        else:
+            primary = "red_goriya"
         return Scenario(
             name=f"{self.name}:{st_name}",
             state=st_name,
@@ -360,8 +443,9 @@ class Stage0aTask(CombatTaskBase):
             max_decisions=self.max_decisions,
             no_damage_decisions=self.no_damage_decisions,
             end_on=("death", "room_clear", "exited_room"),
+            initial_intent=init_intent,
             archetype="stage0a",
-            primary_enemy="stalfos" if st_name.startswith(("1_53", "1_63", "1_33")) else "red_goriya",
+            primary_enemy=primary,
         )
 
     def describe(self) -> dict[str, Any]:
@@ -370,6 +454,123 @@ class Stage0aTask(CombatTaskBase):
             "states": list(self.states),
             "health_half": self.health_half,
             "max_containers": self.max_containers,
+            "max_decisions": self.max_decisions,
+            "no_damage_decisions": self.no_damage_decisions,
+        })
+        return base
+
+
+class AquamentusMixedTask(CombatTaskBase):
+    """Level 1 Boss (`1_35s`) probe supporting Wood Sword melee, Bow+Arrows, and Bombs."""
+
+    name = "stage0a_aquamentus_mixed"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        name: str = "stage0a_aquamentus_mixed",
+        states: Sequence[str] | None = None,
+        weapon_mode: str = "mixed",
+        container_choices: tuple[int, ...] = (3, 3, 3, 4),
+        min_hp_half: int = 2,
+        full_hp_prob: float = 0.25,
+        max_decisions: int = 450,
+        no_damage_decisions: int = 240,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.name = str(name)
+        discovered = discover_states_for_prefix("1_35")
+        self.states = tuple(states) if states is not None else tuple(discovered or ("1_35s_0",))
+        mode = weapon_mode.strip().lower()
+        if mode not in ("mixed", "melee", "bow", "bomb"):
+            raise ValueError(f"Unknown Aquamentus weapon_mode {weapon_mode!r}")
+        self.weapon_mode = mode
+        self.num_archetypes = 3 if mode == "mixed" else 1
+        self.container_choices = tuple(int(c) for c in container_choices)
+        self.min_hp_half = int(min_hp_half)
+        self.full_hp_prob = float(full_hp_prob)
+        self.max_decisions = int(max_decisions)
+        self.no_damage_decisions = int(no_damage_decisions)
+
+    def _pick_mode(self, rng: np.random.Generator) -> str:
+        if self.weapon_mode != "mixed":
+            return self.weapon_mode
+        u = float(rng.random())
+        if u < 0.40:
+            return "melee"
+        if u < 0.80:
+            return "bow"
+        return "bomb"
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        st_name = self.states[int(rng.integers(0, len(self.states)))]
+        max_c = self.container_choices[int(rng.integers(0, len(self.container_choices)))]
+        max_half = 2 * max_c
+        if rng.random() < self.full_hp_prob:
+            hp_half = max_half
+        else:
+            lo = min(self.min_hp_half, max_half - 1)
+            hp_half = int(rng.integers(lo, max_half))
+
+        mode = self._pick_mode(rng)
+        if mode == "bow":
+            overrides = {
+                "sword": 1,
+                "bow": 1,
+                "arrows": 1,
+                "rupees": 20,
+                "bombs": 0,
+                "regular_boomerang": 0,
+                "magic_boomerang": 0,
+            }
+            init_intent = Intent.combat(allow_b_item=True, allow_bombs=False, equip_b_item="bow")
+        elif mode == "bomb":
+            overrides = {
+                "sword": 1,
+                "bow": 0,
+                "arrows": 0,
+                "bombs": 4,
+                "bomb_max": 8,
+                "regular_boomerang": 0,
+                "magic_boomerang": 0,
+            }
+            init_intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+        else:
+            overrides = {
+                "sword": 1,
+                "bow": 0,
+                "arrows": 0,
+                "bombs": 0,
+                "regular_boomerang": 0,
+                "magic_boomerang": 0,
+            }
+            init_intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+
+        return Scenario(
+            name=f"{self.name}:{mode}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "room_clear", "exited_room"),
+            initial_intent=init_intent,
+            archetype=f"aq_{mode}",
+            primary_enemy=f"aquamentus_{mode}",
+        )
+
+    def describe(self) -> dict[str, Any]:
+        base = super().describe()
+        base.update({
+            "states": list(self.states),
+            "weapon_mode": self.weapon_mode,
+            "container_choices": list(self.container_choices),
+            "min_hp_half": self.min_hp_half,
+            "full_hp_prob": self.full_hp_prob,
             "max_decisions": self.max_decisions,
             "no_damage_decisions": self.no_damage_decisions,
         })
@@ -448,7 +649,7 @@ class Goal0CombatTask(CombatTaskBase):
             b_idx = int(rng.choice(len(self._resolved), p=self._probs))
             bname, _, states = self._resolved[b_idx]
             st_name, enemy_label = states[int(rng.integers(0, len(states)))]
-        hp_half, max_c, overrides = sample_goal0_loadout(rng)
+        hp_half, max_c, overrides, init_intent = sample_goal0_loadout(rng, state_name=st_name)
         return Scenario(
             name=f"{bname}:{st_name}",
             state=st_name,
@@ -458,9 +659,13 @@ class Goal0CombatTask(CombatTaskBase):
             max_decisions=self.max_decisions,
             no_damage_decisions=self.no_damage_decisions,
             end_on=("death", "room_clear", "exited_room"),
+            initial_intent=init_intent,
             archetype=bname,
             primary_enemy=enemy_label,
         )
+
+
+
 
     def on_episode_end(self, episode: EpisodeResult) -> None:
         if self.selector is None:
@@ -486,6 +691,508 @@ class Goal0CombatTask(CombatTaskBase):
         return base
 
 
+class L1CombatTask(Goal0CombatTask):
+    """Realistic Level 1 + Overworld approach low-HP combat task (11 rooms, Wood Sword + Cortex B-items)."""
+
+    name = "l1_combat"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        max_decisions: int = 600,
+        no_damage_decisions: int = 300,
+        adaptive: bool = False,
+        allow_4_containers: bool = False,
+    ) -> None:
+        self.allow_4_containers = bool(allow_4_containers)
+        super().__init__(
+            reward_cfg=reward_cfg,
+            gamma=gamma,
+            states_dir=states_dir,
+            buckets=L1_COMBAT_BUCKETS,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+        )
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        if self.selector is not None:
+            rkey = self.selector.next(rng)
+            bname, enemy_label, discovered = self._rooms[rkey]
+            st_name = discovered[int(rng.integers(0, len(discovered)))]
+        else:
+            b_idx = int(rng.choice(len(self._resolved), p=self._probs))
+            bname, _, states = self._resolved[b_idx]
+            st_name, enemy_label = states[int(rng.integers(0, len(states)))]
+        hp_half, max_c, overrides, init_intent = sample_l1_combat_loadout(
+            rng,
+            archetype=bname,
+            state_name=st_name,
+            allow_4_containers=self.allow_4_containers,
+        )
+        return Scenario(
+            name=f"{bname}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "room_clear", "exited_room"),
+            initial_intent=init_intent,
+            archetype=bname,
+            primary_enemy=enemy_label,
+        )
+
+
+
+def _build_goal0_l1_focus_buckets(l1_weight: float = 0.65) -> dict[str, tuple[float, tuple[tuple[str, str], ...]]]:
+    """Combine L1_COMBAT_BUCKETS (65%) with broader GOAL0_BUCKETS (35%) for generalist retention."""
+    out: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {}
+    l1_total = sum(w for w, _ in L1_COMBAT_BUCKETS.values())
+    for k, (w, entries) in L1_COMBAT_BUCKETS.items():
+        out[k] = (l1_weight * (w / l1_total), entries)
+    g0_weight = 1.0 - l1_weight
+    g0_total = sum(w for w, _ in GOAL0_BUCKETS.values())
+    for k, (w, entries) in GOAL0_BUCKETS.items():
+        out[k] = (g0_weight * (w / g0_total), entries)
+    return out
+
+
+class Goal0L1FocusTask(Goal0CombatTask):
+    """65% Level 1 low-HP mastery + 35% broader Goal 0 Overworld/L1-L3 generalist retention."""
+
+    name = "goal0_l1_focus"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        l1_weight: float = 0.65,
+        max_decisions: int = 600,
+        no_damage_decisions: int = 300,
+        adaptive: bool = False,
+    ) -> None:
+        self.l1_weight = float(l1_weight)
+        super().__init__(
+            reward_cfg=reward_cfg,
+            gamma=gamma,
+            states_dir=states_dir,
+            buckets=_build_goal0_l1_focus_buckets(self.l1_weight),
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+        )
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        if self.selector is not None:
+            rkey = self.selector.next(rng)
+            bname, enemy_label, discovered = self._rooms[rkey]
+            st_name = discovered[int(rng.integers(0, len(discovered)))]
+        else:
+            b_idx = int(rng.choice(len(self._resolved), p=self._probs))
+            bname, _, states = self._resolved[b_idx]
+            st_name, enemy_label = states[int(rng.integers(0, len(states)))]
+
+        if bname.startswith("L1_"):
+            hp_half, max_c, overrides, init_intent = sample_l1_combat_loadout(
+                rng,
+                archetype=bname,
+                state_name=st_name,
+                allow_4_containers=True,
+            )
+        else:
+            hp_half, max_c, overrides, init_intent = sample_goal0_loadout(rng, state_name=st_name)
+
+        return Scenario(
+            name=f"{bname}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "room_clear", "exited_room"),
+            initial_intent=init_intent,
+            archetype=bname,
+            primary_enemy=enemy_label,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1a: Multi-Intent Navigation (`GOTO_POINT` + `EXIT_EDGE` + Caves)
+# ---------------------------------------------------------------------------
+_NAV_META_CACHE: dict[tuple[str | None, str], dict[str, Any]] = {}
+
+NAV_L1_EMPTY_PREFIXES: tuple[str, ...] = (
+    "0_77",
+    "0_77cave",
+    "0_47",
+    "0_48",
+    "1_73",
+    "1_22",
+    "1_36",
+)
+NAV_L1_CONTESTED_PREFIXES: tuple[str, ...] = (
+    "0_67",
+    "0_57",
+    "0_37",
+    "0_78",
+    "0_68",
+    "0_58",
+    "0_38",
+    "0_76",
+    "0_66",
+    "0_56",
+    "1_63",
+    "1_53",
+    "1_43",
+    "1_44",
+    "1_45",
+    "1_33",
+    "1_23",
+    "1_7fcave",
+)
+NAV_L1_CAVE_PREFIXES: tuple[str, ...] = (
+    "0_77",
+    "0_37",
+    "0_66",
+    "0_74",
+    "0_44",
+    "0_45",
+    "0_34",
+    "0_2c",
+    "0_2d",
+    "0_2f",
+    "0_21",
+    "0_22",
+)
+
+
+def _scan_nav_room_meta(state_name: str, states_dir: Path | None = None) -> dict[str, Any]:
+    """Scan and cache reachable waypoints, pickups, cave entrances, and exits for one state."""
+    key = (str(states_dir) if states_dir is not None else None, state_name)
+    cached = _NAV_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from .stepper import ZeldaSession
+
+    sess = ZeldaSession(seed=0, states_dir=str(states_dir) if states_dir is not None else None)
+    out = sess.reset(state=state_name, ram_overrides={"keys": 2, "sword": 1}, seed=0)
+    g = out.obs["grid"]
+    ex = out.obs["exits"]
+    lx, ly = float(out.privileged.probe[14]), float(out.privileged.probe[15])
+    r0 = max(0, min(GRID_ROWS - 1, (int(ly) - GAMEPLAY_START_Y) // 8))
+    c0 = max(0, min(GRID_COLS - 1, int(lx) // 8))
+    r1, c1 = min(GRID_ROWS, r0 + 2), min(GRID_COLS, c0 + 2)
+
+    # 1. Reachable non-spawn N/S/W/E exits (open or key-locked)
+    valid_exits: list[str] = []
+    for di, d in enumerate(("N", "S", "W", "E")):
+        if ex[di, 0] > 0.5 and (ex[di, 1] > 0.5 or ex[di, 2] > 0.5):
+            gg = compute_goal_grid(g, Intent.exit_edge(d), has_key=True)
+            gv = float(gg[r0:r1, c0:c1].max())
+            if 0.01 < gv < 0.72:
+                valid_exits.append(d)
+
+    # 2. Reachable cave / dungeon entrance target (TILE_STAIRS_CAVE)
+    cave_target: tuple[float, float] | None = None
+    stairs = np.argwhere(g == TILE_STAIRS_CAVE)
+    if len(stairs) > 0:
+        sr, sc_ = float(stairs[:, 0].mean()), float(stairs[:, 1].mean())
+        tx, ty = sc_ * 8.0 + 4.0, float(GAMEPLAY_START_Y) + sr * 8.0 + 4.0
+        gg = compute_goal_grid(g, Intent.goto_point(tx, ty), has_key=True)
+        gv = float(gg[r0:r1, c0:c1].max())
+        if gv > 0.01 and ((lx - tx) ** 2 + (ly - ty) ** 2) >= 28.0 ** 2:
+            cave_target = (tx, ty)
+
+    # 3. Reachable interior walkable waypoints via BFS from Link's spawn cell
+    # Reuse compute_goal_grid seeded at Link's position to find all connected walkable tiles!
+    reach_from_link = compute_goal_grid(g, Intent.goto_point(lx, ly), has_key=False)
+    waypoints: list[tuple[float, float]] = []
+    for r in range(2, GRID_ROWS - 2):
+        for c in range(2, GRID_COLS - 2):
+            if g[r, c] == TILE_WALKABLE and reach_from_link[r, c] > 0.005:
+                wx = float(c * 8 + 4)
+                wy = float(GAMEPLAY_START_Y + r * 8 + 4)
+                if ((lx - wx) ** 2 + (ly - wy) ** 2) >= 48.0 ** 2:
+                    waypoints.append((wx, wy))
+
+    # 4. Visible pickup targets (e.g., Wood Sword in 0_77cave, Triforce in 1_36w, Bow in 1_7fcave)
+    pickups: list[tuple[float, float]] = []
+    pmask = out.obs["pickup_mask"]
+    pfeats = out.obs["pickups"]
+    for i in range(len(pmask)):
+        if bool(pmask[i]):
+            px = float(pfeats[i, 10]) * 256.0
+            py = float(pfeats[i, 11]) * 176.0 + 64.0
+            if ((lx - px) ** 2 + (ly - py) ** 2) >= 24.0 ** 2:
+                gg = compute_goal_grid(g, Intent.goto_point(px, py), has_key=True)
+                if float(gg[r0:r1, c0:c1].max()) > 0.01:
+                    pickups.append((px, py))
+
+    meta = {
+        "valid_exits": tuple(valid_exits),
+        "cave_target": cave_target,
+        "waypoints": tuple(waypoints),
+        "pickups": tuple(pickups),
+    }
+    _NAV_META_CACHE[key] = meta
+    return meta
+
+
+class NavL1Task(CombatTaskBase):
+    """BotA-style multi-intent navigation benchmark & training suite over Overworld + Level 1.
+
+    Covers 5 archetypes (strictly fair `intent_vec` + Dijkstra `goal_grid`):
+      - `nav_goto_empty` (20%): interior waypoints & pickups in empty/cave/L1 rooms
+      - `nav_goto_contested` (25%): interior waypoints & pickups in enemy-occupied rooms
+      - `nav_goto_cave` (15%): entering caves & Level 1 dungeon entrance (`0_77`, `0_37`, etc.)
+      - `nav_exit_empty` (15%): commanded N/S/W/E exit (open & key-locked) in safe rooms
+      - `nav_exit_contested` (25%): commanded N/S/W/E exit through enemy-occupied rooms
+    """
+
+    name = "nav_l1"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        max_decisions: int = 240,
+        no_damage_decisions: int = 0,
+        adaptive: bool = False,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.states_dir = states_dir
+        self.max_decisions = int(max_decisions)
+        self.no_damage_decisions = int(no_damage_decisions)
+        self.adaptive = bool(adaptive)
+
+        def _collect(prefixes: Sequence[str], predicate: Any) -> list[tuple[str, str]]:
+            items: list[tuple[str, str]] = []
+            for pfx in prefixes:
+                sts = discover_states_for_prefix(pfx, states_dir=states_dir)
+                # Use one canonical variant per doorway suffix (`_0`) for fast scanning,
+                # then keep all `_0/_1/_2` seeds whose `_0` satisfies predicate.
+                groups: dict[str, list[str]] = {}
+                for st in sts:
+                    base = st.rsplit("_", 1)[0] if st[-1].isdigit() and "_" in st else st
+                    groups.setdefault(base, []).append(st)
+                for base, group_sts in groups.items():
+                    meta = _scan_nav_room_meta(group_sts[0], states_dir=states_dir)
+                    if predicate(meta):
+                        for st in group_sts:
+                            _NAV_META_CACHE[(str(states_dir) if states_dir is not None else None, st)] = meta
+                            items.append((base, st))
+            return items
+
+        goto_empty = _collect(NAV_L1_EMPTY_PREFIXES, lambda m: bool(m["waypoints"] or m["pickups"]))
+        goto_contested = _collect(NAV_L1_CONTESTED_PREFIXES, lambda m: bool(m["waypoints"] or m["pickups"]))
+        goto_cave = _collect(NAV_L1_CAVE_PREFIXES, lambda m: m["cave_target"] is not None)
+        exit_empty = _collect(NAV_L1_EMPTY_PREFIXES, lambda m: bool(m["valid_exits"]))
+        exit_contested = _collect(NAV_L1_CONTESTED_PREFIXES, lambda m: bool(m["valid_exits"]))
+
+        raw_buckets = [
+            ("nav_goto_empty", 0.20, goto_empty),
+            ("nav_goto_contested", 0.25, goto_contested),
+            ("nav_goto_cave", 0.15, goto_cave),
+            ("nav_exit_empty", 0.15, exit_empty),
+            ("nav_exit_contested", 0.25, exit_contested),
+        ]
+        self._resolved: list[tuple[str, float, list[tuple[str, str]]]] = []
+        self._rooms: dict[str, tuple[str, str, list[str]]] = {}
+        room_keys: list[str] = []
+        room_priors: list[float] = []
+
+        for bname, weight, entries in raw_buckets:
+            if not entries:
+                continue
+            by_base: dict[str, list[str]] = {}
+            for base, st in entries:
+                by_base.setdefault(base, []).append(st)
+            self._resolved.append((bname, float(weight), entries))
+            per_w = float(weight) / len(by_base)
+            for base, sts in by_base.items():
+                rkey = f"{bname}:{base}"
+                self._rooms[rkey] = (bname, base, sts)
+                room_keys.append(rkey)
+                room_priors.append(per_w)
+
+        total_w = sum(w for _, w, _ in self._resolved)
+        self._probs = np.array([w / total_w for _, w, _ in self._resolved], dtype=np.float64)
+        self.selector: ProbabilisticSelector | None = (
+            ProbabilisticSelector(room_keys, base_priors=room_priors) if self.adaptive and room_keys else None
+        )
+        self._state_to_room_key: dict[str, str] = {}
+        for rkey, (bname, _, sts) in self._rooms.items():
+            for st in sts:
+                self._state_to_room_key[f"{bname}:{st}"] = rkey
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        if self.selector is not None:
+            rkey = self.selector.next(rng)
+            bname, base, sts = self._rooms[rkey]
+            st_name = sts[int(rng.integers(0, len(sts)))]
+        else:
+            b_idx = int(rng.choice(len(self._resolved), p=self._probs))
+            bname, _, entries = self._resolved[b_idx]
+            base, st_name = entries[int(rng.integers(0, len(entries)))]
+
+        meta = _scan_nav_room_meta(st_name, states_dir=self.states_dir)
+        max_c = 3
+        hp_half = 6 if rng.random() < 0.20 else int(rng.integers(2, 6))
+        overrides: dict[str, int] = {
+            "sword": 1,
+            "keys": 2,
+            "bombs": 0,
+            "regular_boomerang": 0,
+            "magic_boomerang": 0,
+        }
+
+        if bname in ("nav_exit_empty", "nav_exit_contested"):
+            exits = meta["valid_exits"]
+            direction = exits[int(rng.integers(0, len(exits)))]
+            intent = Intent.exit_edge(direction, allow_b_item=False, allow_bombs=False)
+            primary = f"{bname}_{direction}"
+        elif bname == "nav_goto_cave":
+            tx, ty = meta["cave_target"]
+            intent = Intent.goto_point(tx, ty, allow_b_item=False, allow_bombs=False)
+            primary = f"cave_{base}"
+        else:
+            pickups = meta["pickups"]
+            waypoints = meta["waypoints"]
+            if pickups and (not waypoints or rng.random() < 0.60):
+                tx, ty = pickups[int(rng.integers(0, len(pickups)))]
+                primary = f"pickup_{base}"
+            else:
+                tx, ty = waypoints[int(rng.integers(0, len(waypoints)))]
+                primary = f"point_{base}"
+            intent = Intent.goto_point(tx, ty, allow_b_item=False, allow_bombs=False)
+
+        return Scenario(
+            name=f"{bname}:{st_name}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=self.no_damage_decisions,
+            end_on=("death", "goal_reached", "exited_room"),
+            initial_intent=intent,
+            archetype=bname,
+            primary_enemy=primary,
+        )
+
+    def on_episode_end(self, episode: EpisodeResult) -> None:
+        if self.selector is None:
+            return
+        sc_name = str(episode.scenario.get("name", ""))
+        rkey = self._state_to_room_key.get(sc_name)
+        if rkey is None:
+            return
+        self.selector.record(
+            rkey,
+            success=bool(episode.success),
+            health_lost=float(episode.events.get("damage_taken", 0.0)) > 0.0,
+        )
+
+    def describe(self) -> dict[str, Any]:
+        base = super().describe()
+        base.update({
+            "adaptive": self.adaptive,
+            "num_rooms": len(self._rooms),
+            "max_decisions": self.max_decisions,
+        })
+        return base
+
+
+class MultiIntentL1Task(CombatTaskBase):
+    """Unified Stage 1a training task: 45% Navigation (`nav_l1`) + 35% L1 Combat + 20% Goal 0 Combat."""
+
+    name = "multi_intent_l1"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        nav_weight: float = 0.45,
+        l1_weight: float = 0.35,
+        goal0_weight: float = 0.20,
+        max_decisions: int = 600,
+        nav_max_decisions: int = 240,
+        no_damage_decisions: int = 300,
+        adaptive: bool = False,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.adaptive = bool(adaptive)
+        self.nav_task = NavL1Task(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=nav_max_decisions,
+            no_damage_decisions=0,
+            adaptive=adaptive,
+        )
+        self.l1_task = L1CombatTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+            allow_4_containers=True,
+        )
+        self.goal0_task = Goal0CombatTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+        )
+        w = np.array([float(nav_weight), float(l1_weight), float(goal0_weight)], dtype=np.float64)
+        self._mix_probs = w / w.sum()
+        self._subtasks = (self.nav_task, self.l1_task, self.goal0_task)
+        self.num_archetypes = (
+            len(self.nav_task._resolved) + len(self.l1_task._resolved) + len(self.goal0_task._resolved)
+        )
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        idx = int(rng.choice(3, p=self._mix_probs))
+        return self._subtasks[idx].scenario(rng, env_index, episode_index)
+
+    def on_episode_end(self, episode: EpisodeResult) -> None:
+        arch = str(episode.scenario.get("archetype", ""))
+        if arch.startswith("nav_"):
+            self.nav_task.on_episode_end(episode)
+        elif arch.startswith("L1_"):
+            self.l1_task.on_episode_end(episode)
+        else:
+            self.goal0_task.on_episode_end(episode)
+
+    def describe(self) -> dict[str, Any]:
+        base = super().describe()
+        base.update({
+            "adaptive": self.adaptive,
+            "mix_probs": [round(float(x), 3) for x in self._mix_probs],
+            "nav_rooms": len(self.nav_task._rooms),
+            "l1_rooms": len(self.l1_task._rooms),
+            "goal0_rooms": len(self.goal0_task._rooms),
+        })
+        return base
+
+
 def make_task(
     name: str,
     *,
@@ -505,8 +1212,82 @@ def make_task(
             reward_cfg=reward_cfg,
             **kwargs,
         )
+    if key in ("stage0a_darknut3", "darknut3"):
+        # Realistic Dungeon 3 White Sword melee flanking probe (3 Red Darknuts, 0 bombs, 75% sub-full HP)
+        defaults: dict[str, Any] = {
+            "name": "stage0a_darknut3",
+            "states": ("3_5bs_0", "3_5cw_0"),
+            "max_containers": 6,
+            "hp_half_range": (4, 11),
+            "full_hp_prob": 0.25,
+            "max_decisions": 450,
+            "no_damage_decisions": 240,
+            "ram_overrides": {"sword": 2, "bombs": 0, "regular_boomerang": 0, "magic_boomerang": 0},
+        }
+        defaults.update(kwargs)
+        return Stage0aTask(reward_cfg=reward_cfg, **defaults)
+    if key in ("stage0a_aquamentus", "aquamentus"):
+        defaults = {
+            "name": "stage0a_aquamentus",
+            "states": ("1_35s_0",),
+            "max_containers": 5,
+            "hp_half_range": (4, 9),
+            "full_hp_prob": 0.25,
+            "max_decisions": 450,
+            "no_damage_decisions": 240,
+            "ram_overrides": {"sword": 1, "bombs": 0, "regular_boomerang": 0, "magic_boomerang": 0},
+        }
+        defaults.update(kwargs)
+        return Stage0aTask(reward_cfg=reward_cfg, **defaults)
+    if key in ("stage0a_aquamentus_mixed", "aquamentus_mixed"):
+        return AquamentusMixedTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("stage0a_aquamentus_unlock", "aquamentus_unlock"):
+        defaults = {
+            "name": "stage0a_aquamentus_unlock",
+            "weapon_mode": "mixed",
+            "container_choices": (6,),
+            "min_hp_half": 8,
+            "full_hp_prob": 0.20,
+            "max_decisions": 450,
+            "no_damage_decisions": 240,
+        }
+        defaults.update(kwargs)
+        return AquamentusMixedTask(reward_cfg=reward_cfg, **defaults)
+    if key in ("stage0a_aquamentus_melee", "aquamentus_melee"):
+        return AquamentusMixedTask(
+            name="stage0a_aquamentus_melee",
+            weapon_mode="melee",
+            reward_cfg=reward_cfg,
+            **kwargs,
+        )
+    if key in ("stage0a_aquamentus_bow", "aquamentus_bow"):
+        return AquamentusMixedTask(
+            name="stage0a_aquamentus_bow",
+            weapon_mode="bow",
+            reward_cfg=reward_cfg,
+            **kwargs,
+        )
+    if key in ("stage0a_aquamentus_bomb", "aquamentus_bomb"):
+        return AquamentusMixedTask(
+            name="stage0a_aquamentus_bomb",
+            weapon_mode="bomb",
+            reward_cfg=reward_cfg,
+            **kwargs,
+        )
+    if key in ("l1_combat", "l1"):
+        return L1CombatTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("goal0_l1_focus", "l1_focus"):
+        return Goal0L1FocusTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("nav_l1", "nav"):
+        return NavL1Task(reward_cfg=reward_cfg, **kwargs)
+    if key in ("multi_intent_l1", "multi_intent", "stage1a"):
+        return MultiIntentL1Task(reward_cfg=reward_cfg, **kwargs)
     if key in ("goal0", "goal0_l1_l3_combat"):
         return Goal0CombatTask(reward_cfg=reward_cfg, **kwargs)
     raise ValueError(
-        f"Unknown task {name!r}; expected one of: stage0a_stalfos, stage0a_goriya, stage0a_stalfos_goriya, goal0"
+        f"Unknown task {name!r}; expected one of: stage0a_stalfos, stage0a_goriya, "
+        "stage0a_stalfos_goriya, stage0a_darknut3, stage0a_aquamentus, "
+        "stage0a_aquamentus_mixed, stage0a_aquamentus_unlock, stage0a_aquamentus_melee, "
+        "stage0a_aquamentus_bow, stage0a_aquamentus_bomb, l1_combat, goal0_l1_focus, "
+        "nav_l1, multi_intent_l1, goal0"
     )

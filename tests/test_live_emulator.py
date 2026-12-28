@@ -60,7 +60,7 @@ def test_live_session_load_step_and_rgb_capture() -> None:
 
 
 @pytest.mark.integration
-def test_live_auto_submenu_swap_charges_zero_gameplay_frames() -> None:
+def test_live_cortex_equip_item_and_zero_cerebellum_menu_spam() -> None:
     _require_valid_rom()
     sess = ZeldaSession(seed=7, render=False)
     sess.reset(
@@ -71,11 +71,17 @@ def test_live_auto_submenu_swap_charges_zero_gameplay_frames() -> None:
         seed=7,
     )
     assert int(sess.game.ram()[ADDR_SELECTED_ITEM]) == 0
-    # Request BOMB_B while Boomerang (slot 0) is selected -> auto-swaps via START submenu!
-    out = sess.step_15hz(MOVE_IDLE, WEAPON_BOMB_B)
-    assert out.menu_frames > 0
-    assert out.play_frames == 4
-    assert int(sess.game.ram()[ADDR_SELECTED_ITEM]) == 1  # Bombs now selected
+
+    # Cerebellum step_15hz NEVER opens START submenu even if an unequipped B-weapon is passed!
+    out_step = sess.step_15hz(MOVE_IDLE, WEAPON_BOMB_B)
+    assert out_step.menu_frames == 0
+    assert out_step.play_frames == 4
+    assert int(sess.game.ram()[ADDR_SELECTED_ITEM]) == 0  # still Boomerang!
+
+    # Cortex equip_item() executes the deterministic START-submenu swap with 0 gameplay frames charged
+    menu_frames = sess.equip_item("bomb", via_menu=True)
+    assert menu_frames > 0
+    assert int(sess.game.ram()[ADDR_SELECTED_ITEM]) == 1  # Bombs now equipped
     assert sess.room_play_frames == 4  # menu_frames NOT charged to room clock!
 
 

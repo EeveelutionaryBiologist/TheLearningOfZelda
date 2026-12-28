@@ -100,6 +100,20 @@ RAM_DIR_UNIT_VEC = {
 }
 
 # B-item slot numbers in SelectedItemSlot ($656)
+B_ITEM_SLOTS: dict[str, int] = {
+    "boomerang": 0,
+    "bomb": 1,
+    "bombs": 1,
+    "arrow": 2,
+    "arrows": 2,
+    "bow": 2,
+    "candle": 4,
+    "recorder": 5,
+    "whistle": 5,
+    "food": 6,
+    "potion": 7,
+    "wand": 8,
+}
 WEAPON_TO_B_SLOT = {
     WEAPON_BOOMERANG_B: 0,
     WEAPON_BOMB_B: 1,

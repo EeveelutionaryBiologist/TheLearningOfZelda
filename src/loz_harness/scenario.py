@@ -115,6 +115,122 @@ GOAL0_BUCKETS: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Verified Level 1 Combat Roster (HANDOFF_L1_COMBAT.md §3-§4)
+# ---------------------------------------------------------------------------
+L1_COMBAT_BUCKETS: dict[str, tuple[float, tuple[tuple[str, str], ...]]] = {
+    "L1_octorok": (
+        0.15,
+        (
+            ("0_67", "octorok_red4"),
+            ("0_57", "octorok_mix4"),
+            ("0_37", "octorok_blue1"),
+        ),
+    ),
+    "L1_gel": (
+        0.08,
+        (
+            ("1_43", "blue_gel"),
+        ),
+    ),
+    "L1_stalfos": (
+        0.21,
+        (
+            ("1_63", "stalfos_3"),
+            ("1_53", "stalfos_5"),
+            ("1_33", "stalfos_3"),
+        ),
+    ),
+    "L1_goriya": (
+        0.20,
+        (
+            ("1_44", "red_goriya_3"),
+            ("1_23", "red_goriya_3"),
+        ),
+    ),
+    "L1_aquamentus_bow": (
+        0.12,
+        (
+            ("1_35", "aquamentus_bow"),
+        ),
+    ),
+    "L1_aquamentus_melee": (
+        0.12,
+        (
+            ("1_35", "aquamentus_melee"),
+        ),
+    ),
+    "L1_wallmaster": (
+        0.12,
+        (
+            ("1_45", "wallmaster"),
+        ),
+    ),
+}
+
+
+def sample_l1_combat_loadout(
+    rng: np.random.Generator,
+    *,
+    archetype: str,
+    state_name: str,
+    allow_4_containers: bool = False,
+) -> tuple[int, int, dict[str, int], Intent]:
+    """Sample realistic Level 1 low-HP Wood Sword loadout + Cortex weapon Intent.
+
+    - Stationary eval (`allow_4_containers=False`): strictly 3 containers (6 half-hearts),
+      80% sub-full HP (`2..5` half-hearts) + 20% full HP (`6/6`).
+    - Training (`allow_4_containers=True`): 75% 3 containers / 25% 4 containers, 80% sub-full.
+    - Cortex-gated B-items (zero START-menu swaps):
+      * `L1_aquamentus_bow`: Bow + Wooden Arrows (`rupees=20`)
+      * `L1_aquamentus_melee`: pure Wood Sword melee
+      * Overworld approach (`0_*`): pure Wood Sword
+      * `1_44` (Boomerang room): 75% pure Wood Sword / 25% Bombs
+      * Other L1 dungeon rooms: 60% pure Wood Sword / 25% Boomerang / 15% Bombs
+    """
+    max_containers = 4 if (allow_4_containers and rng.random() < 0.25) else 3
+    max_half = 2 * max_containers
+    if rng.random() < 0.20:
+        health_half = max_half
+    else:
+        health_half = int(rng.integers(2, max_half))
+
+    overrides: dict[str, int] = {
+        "sword": 1,
+        "magic_boomerang": 0,
+        "bomb_max": 8,
+    }
+    if archetype == "L1_aquamentus_bow":
+        overrides.update({"bow": 1, "arrows": 1, "rupees": 20, "bombs": 0, "regular_boomerang": 0})
+        intent = Intent.combat(allow_b_item=True, allow_bombs=False, equip_b_item="bow")
+    elif archetype == "L1_aquamentus_melee":
+        overrides.update({"bow": 0, "arrows": 0, "bombs": 0, "regular_boomerang": 0})
+        intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+    elif state_name.startswith("0_"):
+        overrides.update({"bombs": 0, "regular_boomerang": 0})
+        intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+    elif state_name.startswith("1_44"):
+        if rng.random() < 0.75:
+            overrides.update({"bombs": 0, "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+        else:
+            overrides.update({"bombs": int(rng.integers(2, 5)), "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+    else:
+        uw = float(rng.random())
+        if uw < 0.60:
+            overrides.update({"bombs": 0, "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+        elif uw < 0.85:
+            overrides.update({"bombs": 0, "regular_boomerang": 1})
+            intent = Intent.combat(allow_b_item=True, allow_bombs=False, equip_b_item="boomerang")
+        else:
+            overrides.update({"bombs": int(rng.integers(2, 5)), "regular_boomerang": 0})
+            intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+
+    return health_half, max_containers, overrides, intent
+
+
 def discover_states_for_prefix(prefix: str, states_dir: Path | None = None) -> list[str]:
     """Return sorted ``.state`` stem names matching ``<prefix>*`` (excluding cave states unless asked)."""
     sdir = states_dir if states_dir is not None else find_states_dir()
@@ -127,34 +243,68 @@ def discover_states_for_prefix(prefix: str, states_dir: Path | None = None) -> l
 def sample_goal0_loadout(
     rng: np.random.Generator,
     *,
-    force_sword: int = 1,
-) -> tuple[int, int, dict[str, int]]:
-    """Sample §4.2 beam-deprived Goal 0 loadout (75% sub-full HP, Wood Sword, optional boomerang/bombs)."""
-    max_containers = 3 if rng.random() < 0.75 else 4
-    max_half = 2 * max_containers
+    force_sword: int | None = None,
+    state_name: str | None = None,
+) -> tuple[int, int, dict[str, int], Intent]:
+    """Sample progression-appropriate, 75% beam-deprived Goal 0 loadout + Cortex weapon Intent.
 
+    - Overworld / Level 1: Wood Sword (tier 1), 3-4 containers.
+    - Level 2: 50% Wood / 50% White Sword, 4-5 containers.
+    - Level 3: White Sword (tier 2), 5-6 containers (matches native Dungeon 3 progression).
+    - Always 75% sub-full HP (pure melee + critical survival) / 25% full HP (Sword Beams).
+    - Clean Cortex weapon authorization (zero START-menu swaps):
+      50% pure sword, 25% Boomerang equipped & allowed, 25% Combat Bombs equipped & allowed.
+    """
+    level = 1
+    if state_name and len(state_name) >= 2 and state_name[0].isdigit() and state_name[1] == "_":
+        level = int(state_name[0])
+
+    if force_sword is not None:
+        sword_tier = int(force_sword)
+        max_containers = 3 if rng.random() < 0.75 else 4
+    elif level >= 3:
+        sword_tier = 2
+        max_containers = 5 if rng.random() < 0.50 else 6
+    elif level == 2:
+        sword_tier = 1 if rng.random() < 0.50 else 2
+        max_containers = 4 if rng.random() < 0.50 else 5
+    else:
+        sword_tier = 1
+        max_containers = 3 if rng.random() < 0.75 else 4
+
+    max_half = 2 * max_containers
     u = rng.random()
     if u < 0.25:
         health_half = max_half  # Full HP -> Sword Beams active
     elif u < 0.75:
-        health_half = int(rng.integers(3, max_half))  # Pure 16px melee
+        lo = min(4 if level >= 3 else 3, max_half - 1)
+        health_half = int(rng.integers(lo, max_half))  # Pure 16px melee
     else:
-        health_half = int(rng.integers(1, 3))  # Critical survival (0.5 - 1.0 heart)
+        hi = min(4 if level >= 3 else 3, max_half)
+        lo = 2 if level >= 3 else 1
+        health_half = int(rng.integers(lo, max(lo + 1, hi)))  # Critical survival
 
+    # Clean Cortex-controlled B-item loadout & authorization (no mixed-item menu spam)
+    uw = rng.random()
     overrides: dict[str, int] = {
-        "sword": force_sword,
-        "regular_boomerang": 1 if rng.random() < 0.40 else 0,
+        "sword": sword_tier,
         "magic_boomerang": 0,
+        "bomb_max": 8,
     }
-    ub = rng.random()
-    if ub < 0.55:
+    if uw < 0.50:
+        overrides["regular_boomerang"] = 0
         overrides["bombs"] = 0
-    elif ub < 0.90:
-        overrides["bombs"] = int(rng.integers(1, 5))
+        intent = Intent.combat(allow_b_item=False, allow_bombs=False, equip_b_item=None)
+    elif uw < 0.75:
+        overrides["regular_boomerang"] = 1
+        overrides["bombs"] = 0
+        intent = Intent.combat(allow_b_item=True, allow_bombs=False, equip_b_item="boomerang")
     else:
-        overrides["bombs"] = 8
-    overrides["bomb_max"] = 8
-    return health_half, max_containers, overrides
+        overrides["regular_boomerang"] = 0
+        overrides["bombs"] = int(rng.integers(2, 7))
+        intent = Intent.combat(allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+
+    return health_half, max_containers, overrides, intent
 
 
 def goal0_sanity_scenario(

@@ -18,6 +18,7 @@ from .constants import (
     REASON_DEATH,
     REASON_EXITED_ROOM,
     REASON_FAULT,
+    REASON_GOAL_REACHED,
     REASON_NO_DAMAGE,
     REASON_NONE,
     REASON_ROOM_CLEAR,
@@ -25,7 +26,7 @@ from .constants import (
     REASON_TRIFORCE,
     REASONS,
 )
-from .intent import Intent
+from .intent import Intent, IntentMode
 from .obs import EVENT_NAMES, PROBE_NAMES, zobs_v1_gym_space
 from .scenario import Scenario
 from .stepper import StepOutcome, ZeldaSession
@@ -43,22 +44,74 @@ def state_signature(ram: np.ndarray, play_frames: int, decisions: int) -> str:
     return h.hexdigest()[:16]
 
 
+def _exit_matches_direction(
+    prev_loc: tuple[int, int, int],
+    cur_loc: tuple[int, int, int],
+    direction: str | None,
+) -> bool:
+    if direction is None:
+        return False
+    old_lvl, old_rm, old_sub = prev_loc
+    new_lvl, new_rm, new_sub = cur_loc
+    old_r, old_c = (old_rm >> 4) & 0xF, old_rm & 0xF
+    new_r, new_c = (new_rm >> 4) & 0xF, new_rm & 0xF
+    d = direction.upper()
+    if d == "N":
+        return new_lvl == old_lvl and new_sub == old_sub and new_r == old_r - 1 and new_c == old_c
+    if d == "S":
+        if old_sub == 1 and new_sub == 0:
+            return True  # exiting cave / cellar South doorway
+        if old_lvl > 0 and new_lvl == 0:
+            return True  # exiting dungeon entrance South back to Overworld
+        return new_lvl == old_lvl and new_sub == old_sub and new_r == old_r + 1 and new_c == old_c
+    if d == "W":
+        return new_lvl == old_lvl and new_sub == old_sub and new_r == old_r and new_c == old_c - 1
+    if d == "E":
+        return new_lvl == old_lvl and new_sub == old_sub and new_r == old_r and new_c == old_c + 1
+    return False
+
+
 def _evaluate_end(
     outcome: StepOutcome,
     scenario: Scenario,
     decisions: int,
     decisions_since_damage: int = 0,
+    intent: Intent | None = None,
+    prev_loc: tuple[int, int, int] | None = None,
 ) -> tuple[bool, bool, int]:
     """Return ``(terminated, truncated, reason_idx)`` for one stepped environment."""
     end_on = scenario.end_on
     events = outcome.privileged.events
+    probe = outcome.privileged.probe
     if outcome.game_over and "death" in end_on:
         return True, False, REASON_DEATH
     if events[EVENT_NAMES.index("triforce_gained")] > 0.5 and "triforce" in end_on:
         return True, False, REASON_TRIFORCE
+
+    exited = events[EVENT_NAMES.index("exited_room")] > 0.5
+    if "goal_reached" in end_on and intent is not None:
+        cur_loc = (int(probe[10]), int(probe[11]), int(probe[12]))
+        if intent.mode == IntentMode.EXIT_EDGE and exited and prev_loc is not None:
+            if _exit_matches_direction(prev_loc, cur_loc, intent.direction):
+                return True, False, REASON_GOAL_REACHED
+        elif intent.mode == IntentMode.GOTO_POINT:
+            if exited and prev_loc is not None:
+                # Entering a cave, cellar, or dungeon counts as reaching an entrance target
+                if cur_loc[2] > prev_loc[2] or cur_loc[0] != prev_loc[0]:
+                    return True, False, REASON_GOAL_REACHED
+            else:
+                lx, ly = float(probe[14]), float(probe[15])
+                if ((lx - intent.tx) ** 2 + (ly - intent.ty) ** 2) <= 10.0 ** 2:
+                    return True, False, REASON_GOAL_REACHED
+                if (
+                    events[EVENT_NAMES.index("sword_gained")] > 0.5
+                    or events[EVENT_NAMES.index("triforce_gained")] > 0.5
+                ):
+                    return True, False, REASON_GOAL_REACHED
+
     if events[EVENT_NAMES.index("room_cleared")] > 0.5 and "room_clear" in end_on:
         return True, False, REASON_ROOM_CLEAR
-    if events[EVENT_NAMES.index("exited_room")] > 0.5 and "exited_room" in end_on:
+    if exited and "exited_room" in end_on:
         return True, False, REASON_EXITED_ROOM
     if scenario.max_decisions > 0 and decisions >= scenario.max_decisions:
         return False, True, REASON_TIME_LIMIT
@@ -103,6 +156,7 @@ class _LocalSlot:
         self.last_rgb_4f: np.ndarray | None = None
         self.actions: list[list[int]] = []
         self.decisions_since_damage: int = 0
+        self.prev_loc: tuple[int, int, int] = (0, 0, 0)
 
     def do_reset(self, scenario: Scenario, seed: int) -> dict[str, Any]:
         self.scenario = scenario
@@ -125,6 +179,8 @@ class _LocalSlot:
             )
             self.last_obs = out.obs
             self.last_rgb_4f = out.rgb_4f
+            pr = out.privileged.probe
+            self.prev_loc = (int(pr[10]), int(pr[11]), int(pr[12]))
             return {
                 "obs": out.obs,
                 "events": out.privileged.events,
@@ -145,9 +201,14 @@ class _LocalSlot:
         except Exception as exc:
             return self._fault_reply(exc, reset=True)
 
+    def set_intent(self, intent: Intent) -> None:
+        self.intent = intent
+        if intent.equip_b_item is not None and self.scenario is not None:
+            self.session.equip_item(intent.equip_b_item, via_menu=True)
+
     def do_step(self, move_face: int, use_weapon: int, intent: Intent | None = None) -> dict[str, Any]:
         if intent is not None:
-            self.intent = intent
+            self.set_intent(intent)
         assert self.scenario is not None, "reset() must be called before step()"
         try:
             if self.record:
@@ -165,8 +226,15 @@ class _LocalSlot:
             else:
                 self.decisions_since_damage += 1
             term, trunc, reason = _evaluate_end(
-                out, self.scenario, self.session.episode_decisions, self.decisions_since_damage
+                out,
+                self.scenario,
+                self.session.episode_decisions,
+                self.decisions_since_damage,
+                intent=self.intent,
+                prev_loc=self.prev_loc,
             )
+            pr = out.privileged.probe
+            self.prev_loc = (int(pr[10]), int(pr[11]), int(pr[12]))
             rec_actions: list[list[int]] | None = None
             sig: str | None = None
             if term or trunc:
@@ -275,7 +343,7 @@ def _worker_main(
             elif cmd == "set_intents":
                 for slot, intent in zip(slots, payload):
                     if intent is not None:
-                        slot.intent = intent
+                        slot.set_intent(intent)
                 conn.send("ok")
             elif cmd == "snapshot_recording":
                 local_idx = int(payload)
@@ -389,7 +457,7 @@ class LozVecEnv(gym.vector.VectorEnv):
         if self._local_slots is not None:
             for slot, intent in zip(self._local_slots, intents):
                 if intent is not None:
-                    slot.intent = intent
+                    slot.set_intent(intent)
         else:
             for conn, part in zip(self._conns, self._partitions):
                 conn.send(("set_intents", [intents[i] for i in part]))

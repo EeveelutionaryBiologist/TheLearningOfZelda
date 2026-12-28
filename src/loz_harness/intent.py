@@ -46,6 +46,10 @@ class Intent:
     ty: float = 148.0
     direction: str | None = None          # "N", "S", "W", "E" (for EXIT_EDGE / PUSH_BLOCK)
     span: tuple[int, int] | None = None   # inclusive sub-tile span along border for EXIT_EDGE
+    # Cortex-owned inventory & weapon authorization controls (Cerebellum never presses START)
+    allow_b_item: bool = True             # authorizes currently equipped non-bomb B-item
+    allow_bombs: bool = False             # authorizes combat bomb placement (independent of BOMB_POINT)
+    equip_b_item: str | None = None       # optional scripted Cortex inventory swap (e.g. "boomerang", "bomb", "bow")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,15 +58,46 @@ class Intent:
             "ty": float(self.ty),
             "direction": self.direction,
             "span": list(self.span) if self.span is not None else None,
+            "allow_b_item": bool(self.allow_b_item),
+            "allow_bombs": bool(self.allow_bombs),
+            "equip_b_item": self.equip_b_item,
         }
 
     @classmethod
-    def combat(cls) -> Intent:
-        return cls(mode=IntentMode.COMBAT, tx=128.0, ty=148.0)
+    def combat(
+        cls,
+        *,
+        allow_b_item: bool = True,
+        allow_bombs: bool = False,
+        equip_b_item: str | None = None,
+    ) -> Intent:
+        return cls(
+            mode=IntentMode.COMBAT,
+            tx=128.0,
+            ty=148.0,
+            allow_b_item=allow_b_item,
+            allow_bombs=allow_bombs,
+            equip_b_item=equip_b_item,
+        )
 
     @classmethod
-    def goto_point(cls, tx: float, ty: float) -> Intent:
-        return cls(mode=IntentMode.GOTO_POINT, tx=float(tx), ty=float(ty))
+    def goto_point(
+        cls,
+        tx: float,
+        ty: float,
+        *,
+        allow_b_item: bool = True,
+        allow_bombs: bool = False,
+        equip_b_item: str | None = None,
+    ) -> Intent:
+        return cls(
+            mode=IntentMode.GOTO_POINT,
+            tx=float(tx),
+            ty=float(ty),
+            allow_b_item=allow_b_item,
+            allow_bombs=allow_bombs,
+            equip_b_item=equip_b_item,
+        )
 
     @classmethod
     def exit_edge(
@@ -71,6 +106,10 @@ class Intent:
         span: tuple[int, int] | None = None,
         tx: float | None = None,
         ty: float | None = None,
+        *,
+        allow_b_item: bool = True,
+        allow_bombs: bool = False,
+        equip_b_item: str | None = None,
     ) -> Intent:
         d = direction.upper()
         if d not in DIR_NAME_TO_IDX:
@@ -98,18 +137,59 @@ class Intent:
                 )
             tx = default_tx if tx is None else tx
             ty = default_ty if ty is None else ty
-        return cls(mode=IntentMode.EXIT_EDGE, tx=float(tx), ty=float(ty), direction=d, span=span)
+        return cls(
+            mode=IntentMode.EXIT_EDGE,
+            tx=float(tx),
+            ty=float(ty),
+            direction=d,
+            span=span,
+            allow_b_item=allow_b_item,
+            allow_bombs=allow_bombs,
+            equip_b_item=equip_b_item,
+        )
 
     @classmethod
-    def bomb_point(cls, tx: float, ty: float) -> Intent:
-        return cls(mode=IntentMode.BOMB_POINT, tx=float(tx), ty=float(ty))
+    def bomb_point(
+        cls,
+        tx: float,
+        ty: float,
+        *,
+        allow_b_item: bool = False,
+        allow_bombs: bool = True,
+        equip_b_item: str | None = "bomb",
+    ) -> Intent:
+        return cls(
+            mode=IntentMode.BOMB_POINT,
+            tx=float(tx),
+            ty=float(ty),
+            allow_b_item=allow_b_item,
+            allow_bombs=allow_bombs,
+            equip_b_item=equip_b_item,
+        )
 
     @classmethod
-    def push_block(cls, tx: float, ty: float, direction: str) -> Intent:
+    def push_block(
+        cls,
+        tx: float,
+        ty: float,
+        direction: str,
+        *,
+        allow_b_item: bool = True,
+        allow_bombs: bool = False,
+        equip_b_item: str | None = None,
+    ) -> Intent:
         d = direction.upper()
         if d not in DIR_NAME_TO_IDX:
             raise ValueError(f"Unknown push direction {direction!r}")
-        return cls(mode=IntentMode.PUSH_BLOCK, tx=float(tx), ty=float(ty), direction=d)
+        return cls(
+            mode=IntentMode.PUSH_BLOCK,
+            tx=float(tx),
+            ty=float(ty),
+            direction=d,
+            allow_b_item=allow_b_item,
+            allow_bombs=allow_bombs,
+            equip_b_item=equip_b_item,
+        )
 
 
 def encode_intent_vec(intent: Intent, link_x: float, link_y: float) -> np.ndarray:

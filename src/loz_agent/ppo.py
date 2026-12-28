@@ -35,7 +35,7 @@ from loz_harness import (
 )
 from loz_harness.constants import REASON_NO_DAMAGE, REASON_TIME_LIMIT
 from loz_harness.replay import save_transcript
-from loz_harness.task import CombatTaskBase, RewardConfig, make_task
+from loz_harness.task import CombatTaskBase, RewardConfig, make_reward_config, make_task
 
 from .model import (
     ControlNet,
@@ -238,10 +238,12 @@ def _slice_obs_np(obs: Mapping[str, np.ndarray], idx: np.ndarray) -> dict[str, n
 def _summarize_episodes(results: Sequence[Any]) -> dict[str, Any]:
     n = max(1, len(results))
     wins = [r for r in results if bool(r.success)]
+    hitless_wins = [r for r in wins if float(r.events.get("damage_taken", 0.0)) <= 1e-6]
     win_secs = sorted(r.play_frames / 60.0 for r in wins)
     return {
         "episodes": len(results),
         "win_rate": float(len(wins) / n),
+        "hitless_rate": float(len(hitless_wins) / n),
         "death_rate": float(sum(1 for r in results if r.reason == "death") / n),
         "exit_rate": float(sum(1 for r in results if r.reason == "exited_room") / n),
         "timeout_rate": float(sum(1 for r in results if r.reason == "time_limit") / n),
@@ -253,6 +255,7 @@ def _summarize_episodes(results: Sequence[Any]) -> dict[str, Any]:
         "dmg_in_mean": float(np.mean([r.events.get("damage_taken", 0.0) for r in results])) if results else 0.0,
         "dmg_out_mean": float(np.mean([r.events.get("damage_dealt", 0.0) for r in results])) if results else 0.0,
         "kills_mean": float(np.mean([r.events.get("kills", 0.0) for r in results])) if results else 0.0,
+        "whiffs_mean": float(np.mean([r.events.get("sword_whiffs", 0.0) for r in results])) if results else 0.0,
     }
 
 
@@ -287,7 +290,12 @@ def evaluate_policy(
     results: list[Any] = []
     saved_paths: list[str] = []
     saved_by_arch: dict[str, int] = {}
-    max_per_arch = max(1, math.ceil(record / 5)) if record >= 5 else record
+    resolved = getattr(task, "_resolved", None)
+    if resolved is not None:
+        n_arch = max(1, len(resolved))
+    else:
+        n_arch = max(1, int(getattr(task, "num_archetypes", 1)))
+    max_per_arch = max(1, math.ceil(record / n_arch)) if n_arch > 1 else record
     if record > 0 and recordings_dir is not None:
         recordings_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -307,7 +315,10 @@ def evaluate_policy(
                     results.append(res)
                     if record > 0 and recordings_dir is not None and len(saved_paths) < record:
                         arch = str(res.scenario.get("archetype", "custom"))
-                        if saved_by_arch.get(arch, 0) < max_per_arch:
+                        remaining_eps = episodes - len(results)
+                        remaining_slots = record - len(saved_paths)
+                        allow_overflow = remaining_eps < remaining_slots
+                        if saved_by_arch.get(arch, 0) < max_per_arch or allow_overflow:
                             t = env.transcript(int(i), policy_name=label)
                             enemy = str(res.scenario.get("primary_enemy", "room"))
                             fname = f"ep_{len(saved_paths):03d}_{arch}_{enemy}_{res.reason}_s{res.seed}.json"
@@ -536,6 +547,7 @@ def train_ppo(
                             step_faults += 1
                         recent_eps.append({
                             "success": bool(res.success),
+                            "hitless": bool(res.success) and float(res.events.get("damage_taken", 0.0)) <= 1e-6,
                             "death": res.reason == "death",
                             "exit": res.reason == "exited_room",
                             "timeout": res.reason == "time_limit",
@@ -545,6 +557,7 @@ def train_ppo(
                             "dmg_in": float(res.events.get("damage_taken", 0.0)),
                             "dmg_out": float(res.events.get("damage_dealt", 0.0)),
                             "kills": float(res.events.get("kills", 0.0)),
+                            "whiffs": float(res.events.get("sword_whiffs", 0.0)),
                         })
 
             roll_secs = time.perf_counter() - t_roll0
@@ -696,6 +709,7 @@ def train_ppo(
                 ep_stats = {
                     "ep_n": float(len(recent_eps)),
                     "win_rate": float(np.mean([e["success"] for e in recent_eps])),
+                    "hitless_rate": float(np.mean([e["hitless"] for e in recent_eps])),
                     "death_rate": float(np.mean([e["death"] for e in recent_eps])),
                     "exit_rate": float(np.mean([e["exit"] for e in recent_eps])),
                     "timeout_rate": float(np.mean([e["timeout"] for e in recent_eps])),
@@ -704,6 +718,7 @@ def train_ppo(
                     "dmg_in_mean": float(np.mean([e["dmg_in"] for e in recent_eps])),
                     "dmg_out_mean": float(np.mean([e["dmg_out"] for e in recent_eps])),
                     "kills_mean": float(np.mean([e["kills"] for e in recent_eps])),
+                    "whiffs_mean": float(np.mean([e["whiffs"] for e in recent_eps])),
                 }
 
             row: dict[str, Any] = {
@@ -782,17 +797,21 @@ def train_ppo(
                     )
                     ev_map[t_name] = {
                         "win": ev_sum["win_rate"],
+                        "hitless": ev_sum["hitless_rate"],
                         "death": ev_sum["death_rate"],
                         "exit": ev_sum["exit_rate"],
                         "timeout": ev_sum["timeout_rate"],
                         "no_damage": ev_sum["no_damage_rate"],
                         "dmg_in": ev_sum["dmg_in_mean"],
                         "kills": ev_sum["kills_mean"],
+                        "whiffs": ev_sum["whiffs_mean"],
                         "win_med_s": ev_sum["win_med_s"],
                         "by_archetype": {
                             ak: {
                                 "n": av["episodes"],
                                 "win": av["win_rate"],
+                                "hitless": av["hitless_rate"],
+                                "dmg_in": av["dmg_in_mean"],
                                 "death": av["death_rate"],
                                 "exit": av["exit_rate"],
                             }
@@ -853,10 +872,16 @@ def train_ppo(
                 if "eval" in row:
                     parts = []
                     for k, v in row["eval"].items():
-                        s = f"{k}:win={100 * v['win']:.1f}%,exit={100 * v['exit']:.1f}%"
+                        s = (
+                            f"{k}:win={100 * v['win']:.1f}%,hit0={100 * v['hitless']:.1f}%,"
+                            f"dmg={v['dmg_in']:.2f},exit={100 * v['exit']:.1f}%"
+                        )
                         ba = v.get("by_archetype", {})
                         if len(ba) > 1:
-                            b_str = " ".join(f"{bk.split('_')[0]}={100 * bv['win']:.0f}%" for bk, bv in ba.items())
+                            def _short_arch(ak: str) -> str:
+                                head = ak.split("_")[0]
+                                return head if (len(head) == 2 and head[0] == "B" and head[1].isdigit()) else ak
+                            b_str = " ".join(f"{_short_arch(bk)}={100 * bv['win']:.0f}%" for bk, bv in ba.items())
                             s += f" [{b_str}]"
                         parts.append(s)
                     ev_s = " | EVAL " + " ".join(parts)
@@ -901,10 +926,20 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--run-name", default=None)
     p.add_argument("--save-every", type=int, default=10)
     p.add_argument("--eval-every", type=int, default=10)
+    p.add_argument("--eval-tasks", nargs="+", default=None, help="Eval task names (default: training task)")
+    p.add_argument("--eval-seed", type=int, default=10_000, help="Base disjoint eval seed")
     p.add_argument("--eval-episodes", type=int, default=100)
     p.add_argument("--eval-final-episodes", type=int, default=200)
     p.add_argument("--eval-record", type=int, default=8)
     p.add_argument("--eval-deterministic", action="store_true")
+    p.add_argument("--reward-preset", default="v2", choices=("v2", "v3"))
+    p.add_argument("--dmg-penalty", type=float, default=None)
+    p.add_argument("--clear-hp-bonus", type=float, default=None)
+    p.add_argument("--hitless-bonus", type=float, default=None)
+    p.add_argument("--exit-penalty", type=float, default=None)
+    p.add_argument("--timeout-penalty", type=float, default=None)
+    p.add_argument("--no-damage-penalty", type=float, default=None)
+    p.add_argument("--hp-potential-scale", type=float, default=None)
     p.add_argument("--init-weights", default=None)
     p.add_argument("--resume", default=None)
     p.add_argument("--no-progress", action="store_true")
@@ -941,6 +976,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_name=args.run_name,
         save_every_updates=args.save_every,
         eval_every_updates=args.eval_every,
+        eval_tasks=tuple(args.eval_tasks) if args.eval_tasks else (),
+        eval_seed=args.eval_seed,
         eval_episodes=args.eval_episodes,
         eval_final_episodes=args.eval_final_episodes,
         eval_record=args.eval_record,
@@ -950,7 +987,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         progress_bar=not args.no_progress,
     )
     model_cfg = ModelConfig(core=args.core)
-    reward_cfg = RewardConfig(gamma=args.gamma)
+    reward_cfg = make_reward_config(
+        args.reward_preset,
+        gamma=args.gamma,
+        damage_taken_penalty=args.dmg_penalty,
+        clear_hp_bonus=args.clear_hp_bonus,
+        hitless_bonus=args.hitless_bonus,
+        exited_room_penalty=args.exit_penalty,
+        timeout_penalty=args.timeout_penalty,
+        no_damage_penalty=args.no_damage_penalty,
+        hp_potential_scale=args.hp_potential_scale,
+    )
     run_dir = train_ppo(ppo_cfg=ppo_cfg, model_cfg=model_cfg, reward_cfg=reward_cfg)
     print(f"[PPO] Done -> {run_dir}", flush=True)
     return 0

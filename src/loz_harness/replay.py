@@ -74,6 +74,9 @@ def scenario_from_dict(d: Mapping[str, Any]) -> Scenario:
         ty=float(raw_intent.get("ty", 148.0)),
         direction=raw_intent.get("direction"),
         span=span,
+        allow_b_item=bool(raw_intent.get("allow_b_item", True)),
+        allow_bombs=bool(raw_intent.get("allow_bombs", False)),
+        equip_b_item=raw_intent.get("equip_b_item"),
     )
     return Scenario(
         name=str(d.get("name", "recorded")),

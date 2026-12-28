@@ -44,6 +44,7 @@ from .constants import (
     ADDR_SWORD_ANIM,
     ADDR_SWORD_BLOCKED,
     ADDR_SWORD_BLOCKED_LONG,
+    B_ITEM_SLOTS,
     BTN_A,
     BTN_B,
     BTN_LEFT,
@@ -313,6 +314,40 @@ class ZeldaSession:
 
         return int(self.game.frame) - start_frame
 
+    @staticmethod
+    def resolve_b_item_slot(item: str | int) -> int:
+        if isinstance(item, int):
+            return int(item)
+        key = str(item).strip().lower()
+        if key not in B_ITEM_SLOTS:
+            raise ValueError(f"Unknown B-item {item!r}; valid: {sorted(B_ITEM_SLOTS)}")
+        return B_ITEM_SLOTS[key]
+
+    def equip_item(
+        self,
+        item: str | int,
+        *,
+        via_menu: bool = True,
+        frame_hook: Callable[[int, str, np.ndarray, np.ndarray | None], None] | None = None,
+    ) -> int:
+        """Cortex / scenario helper to equip a B-item (``"boomerang"``, ``"bomb"``, ``"bow"``, ...).
+
+        When ``via_menu=True`` (real-play Cortex shortcut), runs the deterministic NES ``START``
+        submenu swap (0 gameplay frames charged to ``room_play_frames``).
+        When ``via_menu=False`` (scenario initialization), pokes ``selected_item`` directly.
+        Returns the number of NES menu frames spent.
+        """
+        target_slot = self.resolve_b_item_slot(item)
+        ram = self.game.ram()
+        if int(ram[ADDR_SELECTED_ITEM]) == target_slot:
+            return 0
+        if not via_menu:
+            self.game.apply_ram({"selected_item": target_slot})
+            return 0
+        menu_frames = self._select_b_item(target_slot, frame_hook=frame_hook)
+        self.episode_total_frames += menu_frames
+        return menu_frames
+
     def reset(
         self,
         state: str | None = None,
@@ -329,7 +364,10 @@ class ZeldaSession:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
 
+        active_intent = intent if intent is not None else Intent.combat()
         overrides = dict(ram_overrides) if ram_overrides else {}
+        if active_intent.equip_b_item is not None and "selected_item" not in overrides:
+            overrides["selected_item"] = self.resolve_b_item_slot(active_intent.equip_b_item)
         if health_half is not None or max_containers is not None:
             containers = max_containers if max_containers is not None else 3
             hh = health_half if health_half is not None else (2 * containers)
@@ -374,9 +412,7 @@ class ZeldaSession:
             for i in range(FRAME_SKIP):
                 self._rgb_4f[i] = frame_rgb
 
-        active_intent = intent if intent is not None else Intent.combat()
         self.extractor.reset()
-        priv = self.privileged.on_reset(ram)
         obs = self.extractor.extract(
             ram=ram,
             move_mask_4=self.game.mask[11:15],
@@ -388,6 +424,7 @@ class ZeldaSession:
             link_flashing_4f=int(ram[ADDR_OBJ_INVINCIBILITY]) > 0,
             rng=self.rng,
         )
+        priv = self.privileged.on_reset(ram, intent=active_intent, goal_grid=obs["goal_grid"])
         return StepOutcome(
             obs=obs,
             privileged=priv,
@@ -406,22 +443,23 @@ class ZeldaSession:
         intent: Intent | None = None,
         frame_hook: Callable[[int, str, np.ndarray, np.ndarray | None], None] | None = None,
     ) -> StepOutcome:
-        """Execute one 15 Hz decision (`frame_skip = 4`) with turn-assist & auto-submenu."""
+        """Execute one 15 Hz Cerebellum decision (`frame_skip = 4`) with turn-assist.
+
+        The Cerebellum never presses ``START`` to open the inventory/map submenu;
+        B-item swaps are performed exclusively by Cortex via :meth:`equip_item`.
+        """
         active_intent = intent if intent is not None else Intent.combat()
         move_face = int(move_face)
         use_weapon = int(use_weapon)
         dir_btn = MOVE_TO_BUTTON[move_face]
 
-        # 1. Auto-submenu B-item swap (0 gameplay frames charged!)
         menu_frames = 0
-        if use_weapon in WEAPON_TO_B_SLOT:
-            target_slot = WEAPON_TO_B_SLOT[use_weapon]
-            menu_frames = self._select_b_item(target_slot, frame_hook=frame_hook)
 
-        # 2. 4-frame gameplay window with $394 off-grid turn-align helper
+        # 4-frame gameplay window with $394 off-grid turn-align helper
         flashing_slots: set[int] = set()
         link_flashing = False
         bubble_touched_4f = False
+        sword_active_4f = False
         shield_blocks = 0
         play_frames = 0
 
@@ -469,9 +507,11 @@ class ZeldaSession:
             if frame_hook is not None:
                 frame_hook(pad, "play", ram, frame_rgb)
 
-            # Track 4-frame flashing across all sprites
+            # Track 4-frame flashing and sword activity
             if int(ram[ADDR_OBJ_INVINCIBILITY]) > 0:
                 link_flashing = True
+            if int(ram[ADDR_SWORD_ANIM]) != 0:
+                sword_active_4f = True
             for slot in range(1, 0x0C):
                 if int(ram[ADDR_OBJ_INVINCIBILITY + slot]) > 0:
                     flashing_slots.add(slot)
@@ -518,12 +558,6 @@ class ZeldaSession:
         self.episode_decisions += 1
 
         # 5. Extract zobs_v1 and privileged telemetry
-        priv = self.privileged.on_step(
-            ram=ram,
-            intent=active_intent,
-            shield_blocks=shield_blocks,
-            bubble_touched_4f=bubble_touched_4f,
-        )
         obs = self.extractor.extract(
             ram=ram,
             move_mask_4=self.game.mask[11:15],
@@ -534,6 +568,14 @@ class ZeldaSession:
             flashing_slots_4f=flashing_slots,
             link_flashing_4f=link_flashing,
             rng=self.rng,
+        )
+        priv = self.privileged.on_step(
+            ram=ram,
+            intent=active_intent,
+            shield_blocks=shield_blocks,
+            bubble_touched_4f=bubble_touched_4f,
+            sword_active_4f=sword_active_4f,
+            goal_grid=obs["goal_grid"],
         )
         return StepOutcome(
             obs=obs,

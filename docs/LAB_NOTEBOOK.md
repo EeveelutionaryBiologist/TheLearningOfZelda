@@ -219,3 +219,330 @@ Copied 5 representative replays from `u0140` for visual inspection (`loz-harness
 - `goal0_v1_B1_leever_win.json` (Overworld Red Leevers clear)
 - `goal0_v1_B3_darknut_death.json` (Red Darknuts 3-pack attempt)
 - `goal0_v1_B4_moldorm_death.json` (Level 2 Moldorm boss fight)
+
+---
+
+## Entry 6 — 2026-12-27: `triforce` Adaptive Difficulty Sampling (`ProbabilisticSelector`) & `goal0_adaptive_v2` (6.0M Decisions)
+
+### Changes from `v1` → `v2`
+
+1. **Ported `triforce`'s `ProbabilisticSelector` (`src/loz_harness/task.py`, `vec_env.py`):**
+   - Wired via `Task.on_episode_end(episode)` inside `LozVecEnv` (zero IPC overhead across all 14 workers).
+   - Exact `triforce` formula: shuffled warm-up over all 33 rooms, recency-decayed mean badness rate (`DECAY_FACTOR = 0.9`,
+     `FAILURE_WEIGHT = 2.0`, `DAMAGE_WEIGHT = 1.5`), multiplied by bucket base priors and mixed with a `15%` uniform floor.
+   - Fixed-seed evaluation always runs on the **stationary** `GOAL0_BUCKETS` distribution (`adaptive=False`) for apples-to-apples comparison.
+2. **Closed the `no_damage` passive-dodge loophole (`RewardConfig` v2):**
+   - Set `no_damage_penalty = 5.5` and `timeout_penalty = 5.5` (no bootstrapping on penalized stalls) with `no_damage_decisions = 300` (20 s)
+     and `max_decisions = 600` (40 s), restoring full M30 symmetry (`exit = -6.5`, `timeout = -6.7`, `no_damage = -6.1`, `death = -4.5..-6.7`).
+   - Raised `hp_potential_scale` from `2.0 → 3.0` for sharper per-hit credit on tanky multi-HP enemies.
+3. **Training run (`runs/train/goal0_adaptive_v2`):**
+   - `6,000,000` valid decisions (~24M NES frames, `419` updates, **29m 47s**, ~3,650 dec/s, **0 faults**, `explained_var = +0.95`),
+     `lr: 3e-4 → 3e-5`, `ent_coef: 0.015 → 0.004`.
+
+### Stationary Fixed-Seed Evaluation Curve (`seed = 10000`, `n = 200` periodic / `n = 400` final)
+
+| Update | Decisions | Overall Win | Death | Exit | No-Dmg | Mean Ret | B0 (Fly/Zol) | B1 (Walk/Chg) | B2 (Shoot) | B3 (Darknut) | B4 (Boss/Spec) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v1 u0140` (`n=400`) | 2.00M | 44.5% | 39.2% | 2.2% | 12.8% | −0.36 | 70% | 77% | 47% | 0% | 21% |
+| `v2 u0040` | 571k | 31.0% | 50.5% | 9.5% | 7.0% | −2.84 | 43% | 59% | 29% | 2% | 8% |
+| `v2 u0080` | 1.14M | 40.0% | 48.5% | 5.0% | 4.0% | −1.61 | 57% | 69% | 42% | 2% | 12% |
+| `v2 u0160` | 2.28M | 47.5% | 34.5% | 5.5% | 11.5% | −0.46 | 77% | 74% | 51% | 0% | 21% |
+| `v2 u0240` | 3.43M | 53.0% | 32.0% | 3.5% | 9.5% | +0.23 | 81% | 86% | 47% | 0% | 33% |
+| `v2 u0320` | 4.57M | 55.0% | 31.0% | 1.0% | 11.5% | +0.70 | 78% | 81% | 56% | 0% | **38%** |
+| **`v2 u0400` (`best.pt`)** | **5.71M** | **59.5%** | **28.5%** | 1.5% | 10.0% | **+1.47** | **89%** | **91%** | **59%** | 0% | 20% |
+| `v2 u0419` (`n=400`) | 5.98M | 54.0% | 29.0% | **1.2%** | 12.5% | +0.61 | 86% | 85% | 54% | 0% | 33% |
+
+### Major Breakthroughs (`v1 → v2` at `n = 400`)
+
+- **Passive-dodge loophole completely eliminated on Goriyas & Wallmasters:**
+  - `red_goriya_3`: `6.2% → 52.9%` (`no_damage` dropped `68.8% → 5.9%`!).
+  - `red_goriya_5`: `28.6% → 57.1%`.
+  - **`wallmaster` (`1_45w_0`):** `0.0% → 44.4%` win (6.0 / 8.0 kills/ep!) — Link learned to walk toward walls to flush out invisible (`vis=0`) Wallmasters and sword them down!
+- **Bosses & melee/projectile mastery:**
+  - `moldorm` (L2 boss): `54.5% → 63.6%` win (17.7 / 20 dmg).
+  - `manhandla` (L3 boss): `0.0% → 6.7%` (first full Manhandla clears!).
+  - `blue_gel` (**100%**), `red_octorok` (**100%**), `rope_3` (**100%**), `keese_zol_bubble` (**100%**), `rope_5` (**95%**),
+    `blue_keese_trap` (**93.3%**, 0.13 dmg/ep), `rope_8` (**90%**), `red_leever` (**84.6%**), `red_tektite` (**81.5%**),
+    `zol_6` (**80%**), `zol_trap` (**80%**), `mixed_octorok` (**79.3%**), `stalfos_5` (**71.4%**), `stalfos_3` (**66.7%**).
+- **Adaptive selector behaved as designed:** Top-5 sampling weights automatically locked onto the hardest frontier (`3_59` 9.0%, `3_5b` 7.4%, `3_5c` 6.6%, `3_69` 6.3%, `3_4d` 6.0%) while keeping mastered rooms refreshed at >85% win.
+
+### Remaining Hard Frontier (Diagnosed)
+
+1. **Red Darknuts (`B3`: `0%` win at `u0419`, peaked `3%` at `u0280`):**
+   - Death rate halved (`88% → 46%`) while `no_damage` rose (`10% → 43%`) and `dmg_out` rose (`1.87 → 2.55`): the policy stopped blindly suiciding into front shields, learned to evade Darknuts, and lands occasional flanks (`0.31` kills/ep), but has not yet cracked consistent flank-and-stab / bomb-placement under pure from-scratch multi-task PPO.
+2. **Aquamentus (`1_35s_0`: `0%` win, `0%` death, `100%` `no_damage`, `0.18` dmg):**
+   - Link cleanly dodges the 3-way fireballs for 20 s (`0.27` dmg taken) but rarely connects Wooden Sword melee on Aquamentus's narrow head/horn hurtbox (`(173, 128)`).
+3. **Manhandla (`6.7%` win, `93.3%` death) & Overworld `red_moblin` (`0_5c`: `0%` win, `75%` death):**
+   - High burst damage from 4-direction Manhandla fireballs and open-lane Moblin arrows.
+
+### Saved Replays (`recordings/`)
+
+Copied 5 representative `u0419` replays into `recordings/` (`loz-harness view recordings/`):
+- `goal0_v2_B4_moldorm_win.json` (Level 2 Moldorm boss clear!)
+- `goal0_v2_B1_rope_win.json` (Rope room clear)
+- `goal0_v2_B0_zol_trap_win.json` (Zols + Blade Traps clear)
+- `goal0_v2_B3_darknut5_attempt.json` (5 Red Darknuts evasion/flanking attempt)
+- `goal0_v2_B4_manhandla_attempt.json` (Level 3 Manhandla boss fight)
+
+---
+
+## Entry 7 — 2026-12-27: Isolated Red Darknut Flanking Probe (`darknut3_probe_v1`, 82.5% Clear, Zero Bombs!)
+
+### Root-Cause Discovery on `B3` Red Darknuts
+
+Inspecting native Level 3 save states (`3_5bs_0`, `3_5cw_0`, `3_59e_0`, `3_69c_0`, `3_4dw_0`) showed that real Dungeon 3
+arrivals carry **White Sword (`sword = 2`, 2 hits per Red Darknut)** and **6 heart containers (`12` half-hearts)** —
+whereas `sample_goal0_loadout` had been overriding Dungeon 3 rooms to **Wood Sword (`sword = 1`, 4 hits per Darknut)**
+and **1–3 hearts** (dying in 1–2 touches).
+
+### Isolated Flanking Test (`runs/train/darknut3_probe_v1`)
+
+- **Task:** `stage0a_darknut3` (`3_5bs_0` + `3_5cw_0`, 3 Red Darknuts), **White Sword (`sword = 2`)**, **6 containers**
+  with `75%` sub-full HP (`4..11` half-hearts, pure melee) / `25%` full (`12/12`), **`bombs = 0`**, **`boomerang = 0`**
+  (forces genuine side/rear sword flanking with zero bomb cheese), `max_decisions = 450`, `no_damage_decisions = 240`.
+- **Init & Budget:** Warm-started from `runs/train/goal0_adaptive_v2/checkpoints/best.pt`, `1,500,000` valid decisions
+  (`105` updates, **6m 53s**, ~4,250 dec/s, **0 faults**), `lr: 2e-4 → 3e-5`, `ent_coef: 0.015 → 0.004`.
+
+#### Fixed-Seed Evaluation Curve (`seed = 10000`, sampled policy)
+
+| Checkpoint | Decisions | Eval `n` | Win (`room_clear`) | Death | Exit | No-Dmg | Median Win | Mean Kills | Mean Dmg In (½♥) | Mean Ret |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `u0015` | 214k | 100 | 10.0% | 16.0% | 0.0% | 49.0% | 25.13 s | 0.78 / 3 | 2.45 | −5.94 |
+| `u0030` | 429k | 100 | 26.0% | 16.0% | 1.0% | 32.0% | 22.17 s | 1.44 / 3 | 2.90 | −4.22 |
+| `u0045` | 643k | 100 | 58.0% | 24.0% | 1.0% | 3.0% | 20.03 s | 2.17 / 3 | 3.76 | −0.57 |
+| `u0060` | 857k | 100 | 76.0% | 19.0% | 1.0% | 2.0% | 17.07 s | 2.49 / 3 | 3.88 | +1.65 |
+| `u0075` | 1.07M | 100 | 76.0% | 23.0% | 1.0% | 0.0% | 12.90 s | 2.51 / 3 | 4.30 | +1.75 |
+| **`u0090` (`best.pt`)** | **1.29M** | **100** | **83.0%** | **17.0%** | **0.0%** | **0.0%** | **11.53 s** | **2.64 / 3** | **4.14** | **+2.65** |
+| **`u0105`** | **1.50M** | **200** | **82.5%** | **17.5%** | **0.0%** | **0.0%** | **9.93 s** | **2.68 / 3** | **3.75** | **+3.02** |
+
+### Takeaways & Saved Replay
+
+- **Hard wall cleared:** `ControlNet` + `zobs_v1` (`flank_cos` / `flank_sin`) + 15 Hz `$394` turn-alignment mastered
+  pure-melee Red Darknut flanking (82.5%–83.0% clear, median **9.93 s**, **0.0%** exit, **0.0%** stall) in <7 minutes
+  once given realistic Dungeon 3 progression gear (White Sword + 6 containers).
+- **Implication for `Goal0CombatTask`:** `sample_goal0_loadout` should respect dungeon-appropriate progression gear
+  (e.g., Level 0/1 = Wood Sword / 3–4 containers, Level 2/3 = White Sword / 5–6 containers while keeping `75%` sub-full HP)
+  instead of forcing Wood Sword + 1–3 hearts into Dungeon 3 Darknuts & Manhandla.
+- **Verified pure-melee winning replay (`recordings/`):**
+  - `recordings/darknut3_probe_v1_3_5cw_0_melee_win.json` (`3_5cw_0`, `7/12` half-hearts = **no Sword Beams**, `0` bombs,
+    clears all 3 Red Darknuts in **76 decisions / 5.07 s**, `verify: ok = True`, `sig = 1bbe91e46b246a09`).
+
+---
+
+## Entry 8 — 2026-12-27: Cortex-Owned Inventory (`equip_item`), Zero Menu Spam, `sword_whiffs`, & `goal0_adaptive_v3` (63.2% Overall, All 5 Buckets Active!)
+
+### Architectural & Reward Upgrades (`v2 → v3`)
+
+Visual replay inspection of `v2` surfaced two concrete behavioral flaws — both fixed structurally before `v3`:
+
+1. **Removed `START`-submenu switching from Cerebellum (`stepper.py`, `intent.py`, `obs.py`, `vec_env.py`):**
+   - `v2` had spammed the inventory/map screen in mixed-item rooms (`goal0_v2_B0_zol_trap_win`) because `step_15hz`
+     auto-swapped B-items with 0 gameplay frames / 0 penalty.
+   - `step_15hz` now **never presses `START`** (`menu_frames == 0` always during Cerebellum control).
+   - Added Cortex-owned `ZeldaSession.equip_item(item, via_menu=True)` and three orthogonal `Intent` controls:
+     `allow_b_item`, `allow_bombs` (independent of `IntentMode.BOMB_POINT`), and `equip_b_item`.
+   - `compute_fair_action_masks` strictly unmasks **only the currently equipped NES B-item (`$656`)** and only when
+     authorized by Cortex.
+2. **Disciplined swordplay (`sword_whiffs`, `sword_whiff_penalty = 0.025`):**
+   - Added privileged `sword_whiffs` tracking (swings completing with 0 damage dealt and no sword beam fired — including
+     bounces off Darknut front shields) to eliminate frantic empty-air sword mashing.
+3. **Progression-appropriate Goal 0 loadouts (`scenario.py`):**
+   - OW/L1: Wood Sword (3–4 containers), L2: 50% Wood / 50% White (4–5 containers), L3: White Sword (5–6 containers),
+     always 75% sub-full HP, with clean single-item Cortex authorizations (`50%` sword-only, `25%` Boomerang, `25%` Combat Bombs).
+   - Verified **36 / 36** unit & integration tests passing (`5.51 s`).
+
+### Experiment `goal0_adaptive_v3` (6.0M Decisions from Scratch, 26m 08s)
+
+- **Speedup from zero menu spam:** ~4,150 dec/s end-to-end (down from 29m 47s in `v2` to **26m 08s**), **0 faults**,
+  `explained_var = +0.94`, `entropy = 0.93`, **0 menu frames** across all 15 recorded eval episodes.
+
+#### Stationary Fixed-Seed Evaluation Curve (`seed = 10000`, `n = 200` periodic / `n = 400` final)
+
+| Run / Checkpoint | Decisions | Overall Win | Death | Exit | No-Dmg | Mean Ret | B0 (Fly/Zol) | B1 (Walk/Chg) | B2 (Shoot) | B3 (Darknut) | B4 (Boss/Spec) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v1 u0140` (`n=400`) | 2.00M | 44.5% | 39.2% | 2.2% | 12.8% | −0.36 | 70% | 77% | 47% | 0% | 21% |
+| `v2 u0419` (`n=400`) | 5.98M | 54.0% | 29.0% | 1.2% | 12.5% | +0.61 | 86% | 85% | 54% | 0% | 33% |
+| `v3 u0080` | 1.14M | 43.0% | 46.0% | 8.0% | 3.0% | −1.62 | 80% | 65% | 35% | 14% | 33% |
+| `v3 u0240` | 3.42M | 51.0% | 39.0% | 5.5% | 4.0% | −0.41 | 86% | 64% | 41% | 34% | 37% |
+| `v3 u0320` | 4.57M | 60.0% | 33.5% | 2.0% | 4.5% | +0.82 | 90% | 71% | 47% | **48%** | **53%** |
+| `v3 u0400` | 5.70M | 62.5% | 28.5% | 3.5% | 5.5% | +1.37 | 89% | 68% | **64%** | 43% | 48% |
+| **`v3 u0419` (`best.pt`, `n=400`)** | **5.98M** | **63.2%** | **28.2%** | **1.2%** | **6.8%** | **+1.35** | **89%** | **82%** | **57%** | **47%** | **50%** |
+
+#### Key Per-Enemy Highlights at `u0419` (`n = 400`)
+
+- **7 enemy classes at 100.0% clear:** `blue_gel`, `blue_keese_trap` (0.27 dmg/ep), `red_octorok` (0.33 dmg/ep), `rope_3`, `rope_8`, `zol_6` (0.29 dmg/ep), `zol_trap` (0.22 dmg/ep).
+- **Generalist Red Darknut breakthrough (`B3 = 47%`):**
+  - `red_darknut_3`: **68.0%** (2.36 / 3 kills), `red_darknut_5`: **40.9%** (3.14 / 5 kills), `red_darknut_8`: **33.3%** (4.89 / 8 kills, 21.8 dmg dealt!).
+- **Boss & Special breakthrough (`B4 = 50%`):**
+  - `moldorm`: **83.3%** (1.37 dmg/ep), `wallmaster`: **64.3%** (0.07 dmg/ep!), `manhandla`: **16.7%**.
+- **Clean sword discipline verified in replays:** `sword_whiffs` dropped to just `3–9` per entire room clear (e.g., Moldorm cleared in 62 decisions / 4.13 s with only **3 whiffs**, 0 bombs, 0 menu frames!).
+- **Only 2 stubborn zero-win rooms remaining:** `aquamentus` (`1_35s_0`: 0% win, 0% death, 91.7% `no_damage`, 0.00 dmg dealt — narrow head hurtbox behind 3-way fireballs) and Overworld `red_moblin` (`0_5cw_0`: 0% win, 66.7% death).
+
+### Verified `v3` Replays (`recordings/`, all `ok = True`, `0` menu frames)
+
+- `goal0_v3_B0_zol_trap_clean_win.json` (Zols + Blade Traps, `2/10` HP, 5 whiffs, 0 bombs, 0 menu frames, 2.33 s)
+- `goal0_v3_B4_moldorm_3whiff_win.json` (Moldorm boss, `7/10` HP pure melee, 3 whiffs, 0 bombs, 0 menu frames, 4.13 s)
+- `goal0_v3_B3_darknut3_win.json` (3 Red Darknuts clear in 5.80 s, 0 bombs, 0 menu frames)
+- `goal0_v3_B1_stalfos3_win.json` (Stalfos clear, 6 whiffs, 0 menu frames)
+- `goal0_v3_B0_tektite_win.json` (Overworld Red Tektites clear, 3 whiffs, 0 menu frames)
+
+---
+
+## Entry 9 — 2026-12-28: Telemetry Polish & Aquamentus (`1_35s`) Multi-Weapon Breakthrough (`aquamentus_probe_v2`)
+
+### Telemetry & Harness Updates (Phase 0)
+
+- Added `hitless_rate` (fraction of episodes clearing with `0` damage taken) and `whiffs_mean` (`sword_whiffs`) to `_summarize_episodes`, rollout logs, and periodic eval summaries in `src/loz_agent/ppo.py`.
+- Fixed single-archetype replay recording cap in `evaluate_policy` so single-room probes save all requested `--eval-record` transcripts.
+- Added `--eval-tasks`, `--eval-seed`, `--reward-preset` (`v2`/`v3`), reward override CLI flags, and `hitless_bonus` (tracked via cumulative episode `damage_taken`) in `RewardConfig` / `CombatTaskBase`.
+- Added `AquamentusMixedTask` (`stage0a_aquamentus_mixed`, `stage0a_aquamentus_unlock`) testing realistic Level 1 `1_35s` loadouts across 3 Cortex-authorized weapon modes (`40%` Wood Sword pure melee, `40%` Bow + Wooden Arrows, `20%` Bombs; zero START-menu switching). Verified **39 / 39** tests passing (`5.58 s`).
+
+### Root-Cause Diagnosis of `v3`'s `0.00`-Damage Deadlock on `1_35s_0`
+
+- Live 240-step diagnostic rollouts of `goal0_adaptive_v3/best.pt` across all 3 weapon modes showed Link immediately camping in the upper-left corner `(40, 93)` dodging 3-way fireballs with `0` sword swings and `0.00` damage dealt, never aligning with Aquamentus's `(178, 128)` head hurtbox.
+- **`aquamentus_probe_v1` (2.0M dec, 9m 22s, warm-started from `v3/best.pt`, realistic 3–4 containers):** Remained stuck in the low-entropy corner-camping local optimum (`ent → 0.40`, `dmg_out ≤ 0.06`) until `u0136`, where it finally broke through on Bow+Arrows (`aq_bow = 8.8%`, `dmg_out = 1.56` by `u0140`) while `aq_melee` remained at `0.0%` (`0.00` dmg).
+- **Exploration unlock (`aquamentus_probe_v2`, 1.5M dec, 6m 34s, warm-started from `probe_v1/best.pt`):**
+  - Trained on `stage0a_aquamentus_unlock` (`6` heart containers, `80%` sub-full HP, `ent_coef: 0.035 → 0.012`, `hp_potential_scale = 5.0`, `damage_taken_penalty = 0.25`, `no_damage_penalty = 8.0`) so exploring across the fireball barrage into `(178, 128)` strictly outscored passive stalling — while evaluating periodically on the **unmodified realistic low-HP `stage0a_aquamentus_mixed`** (`3–4` containers, `75%` sub-full HP, `seed = 20000`).
+
+### Realistic Low-HP Evaluation (`stage0a_aquamentus_mixed`, `seed = 20000`, `n = 300`, `u0105` / `best.pt`)
+
+| Weapon Mode | `n` | Win (`room_clear`) | Hitless | Death | No-Dmg | Mean Dmg In (½♥) | Mean Whiffs | Median Win |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Overall (`mixed`)** | **300** | **96.7%** | **65.0%** | **3.3%** | **0.0%** | **0.49** | **2.8** | **2.80 s** |
+| **Bow + Arrows (`aq_bow`)** | 116 | **100.0%** | **94.8%** | 0.0% | 0.0% | **0.05** | 1.6 | **2.40 s** |
+| **Bombs (`aq_bomb`)** | 66 | **98.5%** | **74.2%** | 1.5% | 0.0% | **0.32** | 1.2 | **2.47 s** |
+| **Wood Sword Melee (`aq_melee`)** | 118 | **92.4%** | **30.5%** | 7.6% | 0.0% | **1.03** | 4.8 | **4.33 s** |
+
+- **Verified replays saved (`recordings/`, `verify: ok = True`, `0` menu frames):**
+  - `recordings/aquamentus_probe_v2_bow_win.json` (`5/6` HP, Bow+Arrows, 34 decisions / 2.27 s)
+  - `recordings/aquamentus_probe_v2_melee_subfull_win.json` (`4/6` sub-full HP, pure Wood Sword melee, 0 bombs/beams, 61 decisions / 4.07 s)
+
+---
+
+## Entry 10 — 2026-12-28: Level 1 Low-HP Suite (`l1_combat`) & 3-Way Reward Calibration A/B
+
+### `l1_combat` Suite & Baselines (`seed = 20000`, `n = 200 / 400`)
+
+Implemented `L1CombatTask` (`l1_combat`: all 11 verified Overworld approach + Level 1 rooms across 7 archetypes — `Octoroks`, `Blue Gels`, `Stalfos`, `Red Goriyas`, `Aquamentus Bow`, `Aquamentus Melee`, `Wallmasters` — at strict `3` heart containers, `80%` sub-full HP `2..5`, Wood Sword, Cortex-gated B-items, zero menu frames) and `Goal0L1FocusTask` (`goal0_l1_focus`: 65% L1 + 35% Goal 0 with room-level `ProbabilisticSelector`). Verified **40 / 40** tests passing.
+
+Controlled 3-way reward calibration on `l1_combat --adaptive` (`2.0M` decisions each, ~8m 50s each, identical warm-start `aquamentus_probe_v2/best.pt`, `seed = 0`, `lr: 2e-4 → 3e-5`, `ent_coef: 0.015 → 0.004`):
+
+| Run / Reward Config | Overall Win (`n=400`) | Hitless | Death | Exit | No-Dmg | Mean Dmg In (½♥) | Aq Bow | Aq Melee | Gel | Goriya | Octorok | Stalfos | Wallmaster |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v3_best` baseline (`n=200`) | 65.5% | 36.5% | 7.5% | 1.5% | 24.0% | 0.75 | 0.0% | 0.0% | 100% | 53.8% | 85.7% | 94.9% | 81.0% |
+| `aq_probe_v2` init (`n=200`) | 69.0% | 31.5% | 13.0% | 13.0% | 5.0% | 1.18 | 100% | 91.7% | 100% | 62.0% | 81.1% | 70.6% | 0.0% |
+| **Arm A: `l1_ab_rew_v2`** (`dmg=0.55, hp=2.0, hit0=0.0`) | **86.5%** | **53.0%** | 8.8% | **1.8%** | **3.0%** | **0.77** | **100%** | **95.8%** | **100%** | 69.1% | **91.5%** | 86.7% | **85.1%** |
+| **Arm B: `l1_ab_rew_v3`** (`dmg=0.85, hp=3.5, hit0=1.0`) | 83.5% | 49.0% | 9.8% | 2.2% | 4.2% | 0.87 | 97.5% | 87.8% | 100% | 71.1% | 90.1% | 83.1% | 73.9% |
+| **Arm C: `l1_ab_rew_v2b`** (`dmg=0.65, hp=3.0, hit0=1.0`) | 83.8% | 43.0% | **6.2%** | 4.2% | 4.5% | 0.82 | **100%** | 93.9% | **100%** | **78.6%** | 87.5% | **93.0%** | 38.6% |
+
+### Key Takeaways for Phase 3 Long Training
+
+1. **Steep damage penalties (`0.85` in Arm B) backfire via melee hesitation:** Arm B showed elevated early `no_damage` stalls (`11.5%` at `u0035`) and worse `dmg_in` (`0.87`) than Arm A (`0.77`) because hanging back caused Link to get cornered by Stalfos and Aquamentus fireballs.
+2. **Gentle damage penalty (`0.65`) + positive win-side HP/hitless bonuses (`clear_hp=3.0, hitless=1.0` in Arm C) sharply cuts deaths on hard melee/shooter rooms:** Arm C reduced overall death rate by 30% (`8.8% → 6.2%`), pushed Red Goriyas `+9.5%` (`69.1% → 78.6%`, deaths `26.6% → 18.4%`) and Stalfos `+6.3%` (`86.7% → 93.0%`, `0.0%` death, `0.68` dmg/ep), while only lagging on `1_45w` Wallmaster door-exits (`34.1%` exit) within the short 2M window.
+3. **Selected Phase 3 Reward Config (`v2b-firm`):** `damage_taken_penalty = 0.65`, `clear_hp_bonus = 3.0`, `hitless_bonus = 1.0`, `exited_room_penalty = 7.5`, `timeout_penalty = 6.5`, `no_damage_penalty = 6.5`, `death_penalty = 4.5` (strict M30 ordering: `-7.5 ≤ -7.1` even after losing 4 half-hearts).
+
+---
+
+## Entry 11 — 2026-12-28: Level 1 Low-Damage Combat Mastery & Generalist Leap (`l1_mastery_v1`, 11.92M Decisions)
+
+### Run Configuration (`runs/train/l1_mastery_v1`)
+
+- **Task:** `goal0_l1_focus --adaptive` (`65%` Level 1 + Overworld approach rooms / `35%` broader `GOAL0_BUCKETS` with room-level `ProbabilisticSelector`).
+- **Warm-start:** `runs/train/l1_ab_rew_v2/checkpoints/best.pt` (`--init-weights`, fresh Adam).
+- **Reward (`v2b-firm`, M30-safe):** `damage_taken_penalty = 0.65`, `clear_hp_bonus = 3.0`, `hitless_bonus = 1.0`, `exited_room_penalty = 7.5`, `timeout_penalty = 6.5`, `no_damage_penalty = 6.5`, `death_penalty = 4.5`, `hp_potential_scale = 3.0`, `sword_whiff_penalty = 0.025`.
+- **Budget & runtime:** `11,923,273` valid decisions (`838` updates, **53m 27s**, ~4,000 dec/s end-to-end, `112` envs / `14` workers, `lr: 2.5e-4 → 2e-5`, `ent_coef: 0.012 → 0.003`), **0 faults**, **0 menu frames**, `explained_var = +0.94..0.97`, `entropy = 0.56`, `approx_kl = 0.0011`.
+- **Milestone checkpoint:** `runs/train/l1_mastery_v1/checkpoints/best.pt` (`u0838`).
+
+### Dual Stationary Evaluation Progression (`goal0` `seed=10000` & `l1_combat` `seed=20000`, `n=200` periodic / `n=400` final)
+
+| Update | Decisions | `l1_combat` Win | `l1` Hitless | `l1` Dmg In | `goal0` Win | `goal0` Hitless | `goal0` Dmg In | B0 | B1 | B2 | B3 (Darknut) | B4 (Boss/Spec) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `v3 u0419` (prior best) | 5.98M | 65.5% | 36.5% | 0.75 | 63.2% | — | — | 89% | 82% | 57% | 47% | 50% |
+| `u0060` | 0.85M | 89.5% | 55.0% | 0.70 | 62.5% | 27.0% | 2.04 | 89% | 67% | 56% | 33% | 70% |
+| `u0240` | 3.42M | 92.5% | 57.5% | 0.61 | 71.5% | 33.0% | 1.87 | 94% | 75% | 61% | 59% | 77% |
+| `u0480` | 6.83M | 94.5% | 68.5% | 0.54 | 81.0% | 41.5% | 1.31 | 97% | 85% | 72% | 72% | 84% |
+| `u0660` | 9.39M | 97.5% | 68.5% | 0.41 | 82.0% | 49.0% | 1.11 | 100% | 79% | 74% | 76% | 87% |
+| `u0780` | 11.10M | 97.5% | 75.5% | 0.30 | 81.5% | 49.0% | 1.12 | 95% | 79% | 75% | 73% | 91% |
+| **`u0838` (`best.pt`, `n=400`)** | **11.92M** | **98.2%** | **77.5%** | **0.33** | **83.8%** | **49.2%** | **1.17** | **97%** | **86%** | **80%** | **78%** | **79%** |
+
+### Final Level 1 Low-HP Suite Verification (`l1_combat`, `seed=20000`, `n=400`, strict 3 containers / 80% sub-full HP)
+
+| Archetype / Room Group | Target Goal | `n` | Win | Hitless | Death | Exit | No-Dmg | Mean Dmg In (½♥) | Mean Whiffs | Median Win |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Overall (`l1_combat`)** | — | **400** | **98.2%** | **77.5%** | **1.2%** | **0.2%** | **0.2%** | **0.33** | **4.5** | **5.27 s** |
+| **Octoroks (`0_67`, `0_57`, `0_37`)** | ≥95%, ≤0.5 ½♥ | 71 | **97.2%** | **84.5%** | 1.4% | 0.0% | 1.4% | **0.25** | 3.4 | 3.27 s |
+| **Blue Gels (`1_43`)** | ≥98%, ≤0.25 ½♥ | 26 | **100.0%** | **92.3%** | 0.0% | 0.0% | 0.0% | **0.08** | 2.3 | 4.07 s |
+| **Stalfos (`1_63`, `1_53`, `1_33`)** | ≥95%, ≤0.6 ½♥ | 74 | **100.0%** | **78.4%** | 0.0% | 0.0% | 0.0% | **0.24** | 5.2 | 5.60 s |
+| **Red Goriyas (`1_44`, `1_23`)** | ≥85%, ≤1.0 ½♥ | 95 | **95.8%** | **62.1%** | 4.2% | 0.0% | 0.0% | **0.67** | 4.4 | 7.80 s |
+| **Aquamentus (`1_35`, Bow+Arrows)** | ≥90%, ≤1.0 ½♥ | 40 | **100.0%** | **97.5%** | 0.0% | 0.0% | 0.0% | **0.03** | 1.7 | 2.40 s |
+| **Aquamentus (`1_35`, Wood Sword)** | ≥75%, ≤1.5 ½♥ | 48 | **100.0%** | **52.1%** | 0.0% | 0.0% | 0.0% | **0.58** | 5.0 | 4.40 s |
+| **Wallmasters (`1_45`)** | ≥70%, ≤0.5 ½♥ | 46 | **97.8%** | **97.8%** | 0.0% | 2.2% | 0.0% | **0.02** | 8.3 | 16.00 s |
+
+- **3-Mode Aquamentus (`stage0a_aquamentus_mixed`, `seed=20000`, `n=300`):** **99.7% overall win** (`72.0%` hitless, `0.31` ½♥, `0` faults):
+  - `aq_bow`: **100.0%** (`95.7%` hitless, `0.04` ½♥, `2.40 s`)
+  - `aq_bomb`: **100.0%** (`69.2%` hitless, `0.31` ½♥, `2.73 s`)
+  - `aq_melee`: **99.2%** (`50.4%` hitless, `0.58` ½♥, `4.40 s`)
+- **Generalist `goal0` highlights (`seed=10000`, `n=400`, `0.0%` `no_damage`, `0` faults):**
+  - `red_darknut_3`: **87.5%** (`37.5%` hitless, `3.0` whiffs; and **100.0%** / `55%` hitless on isolated pure-melee `stage0a_darknut3` `n=20`!)
+  - `red_darknut_5`: **79.1%** (`32.6%` hitless), `red_darknut_8`: **65.0%**.
+  - `aquamentus`: **100.0%**, `wallmaster`: **100.0%** (`100%` hitless!), `moldorm`: **80.0%**, `manhandla`: **25.0%** (`8.3%` hitless), `red_goriya_5`: **100.0%** (`0.62` ½♥), `red_moblin`: **37.5%** (last zero-win room cleared!).
+  - **Every single one of the 33 rooms in `goal0` now has positive win rate, with 13 enemy classes at 100.0% clear.**
+
+### Verified Showcase Replays (`recordings/`, all `verify: ok = True`, `0` menu frames, all sub-full HP & hitless!)
+
+- `recordings/l1_mastery_aquamentus_bow_win.json` (`1_35s_2`, `5/6` HP, Bow+Arrows, **0 dmg**, 1 whiff, 2.67 s, `sig=771100b6595d5fb7`)
+- `recordings/l1_mastery_aquamentus_melee_win.json` (`1_35s_0`, `2/6` HP, pure Wood Sword melee, **0 dmg**, 5 whiffs, 4.33 s, `sig=46b2b4edf96af4e8`)
+- `recordings/l1_mastery_goriya3_lowdmg_win.json` (`1_44w_1`, `3/6` HP, 3 Red Goriyas, **0 dmg**, 1 whiff, 3.80 s, `sig=fc2e1af0484e5f87`)
+- `recordings/l1_mastery_stalfos5_lowdmg_win.json` (`1_53s_0`, `4/6` HP, 5 Stalfos, **0 dmg**, **0 whiffs**, 3.07 s, `sig=67deb0c811bbf8e8`)
+- `recordings/l1_mastery_darknut3_retention_win.json` (`3_5cw_0`, `8/12` HP, 3 Red Darknuts pure White Sword melee, 0 bombs, **0 dmg**, 1 whiff, 5.20 s, `sig=3a7c721ded514616`)
+
+### Milestone Verdict
+
+All Level 1 combat prerequisites (§4 of `docs/HANDOFF_L1_COMBAT.md`) are cleared with substantial margin (`98.2%` overall win, `77.5%` hitless, `0.33` ½♥ mean damage taken, `0` faults, `0` menu frames) while simultaneously lifting generalist `goal0` performance from `63.2% → 83.8%`. Cerebellum (`ControlNet`) is ready for **Cortex + Hippocampus integration for the unbroken Goal 1 Level 1 playthrough**.
+
+---
+
+## Entry 12 — 2026-12-28: Stage 1a Multi-Intent Navigation (`GOTO_POINT` + `EXIT_EDGE` + Caves) & First Unbroken Power-On Goal 1 On-Rails Clears!
+
+### Harness & Task Implementation
+
+- **Privileged Navigation Probe & `goal_reached` Termination (`obs.py`, `stepper.py`, `vec_env.py`):**
+  - Extended privileged `PROBE_NAMES` (never seen by `ControlNet`) with `link_x`, `link_y`, `goal_val` (max `goal_grid` geodesic value over Link's 2×2 sub-tile footprint), and `nav_mode` (`1.0` for non-`COMBAT` intents).
+  - Wired exact `REASON_GOAL_REACHED` termination in `_evaluate_end`:
+    - `GOTO_POINT`: within `10 px` Euclidean distance of `(tx, ty)`, cave/dungeon entry (`in_cave` or `level` transition), or pickup acquisition (`sword_gained` / `triforce_gained`).
+    - `EXIT_EDGE`: room transition matching commanded cardinal direction (`N/S/W/E`), including South cave/cellar exit (`in_cave: 1 → 0`) and South dungeon exit (`level: >0 → 0`). Any non-matching exit terminates as penalized `exited_room`.
+  - Generalized `CombatTaskBase.reward()` to apply Ng et al. potential shaping over `goal_val` (`nav_potential_scale = 4.0`, latching initial `phi` on reset for zero reset spike) with identical `clear_bonus + clear_hp_bonus + hitless_bonus` scale and M30 failure-cost symmetry.
+- **New Tasks (`src/loz_harness/task.py`):**
+  - `NavL1Task` (`nav_l1`, `seed = 30000`): 5 BFS-verified reachable navigation archetypes across Overworld + Level 1 (`nav_goto_empty`, `nav_goto_contested`, `nav_goto_cave`, `nav_exit_empty`, `nav_exit_contested`, including key-locked doors with `keys = 2`).
+  - `MultiIntentL1Task` (`multi_intent_l1`): 45% `nav_l1` + 35% `l1_combat` + 20% `goal0` with per-subtask adaptive `ProbabilisticSelector`.
+  - Verified **41 / 41** unit & integration tests passing (`5.99 s`).
+
+### Stage 1a Multi-Intent Training (`runs/train/stage1a_multi_intent_v1`, 5.95M Decisions, 30m 47s)
+
+- **Warm-start:** `runs/train/l1_mastery_v1/checkpoints/best.pt`, `v2b-firm` rewards, `lr: 2e-4 → 2e-5`, `ent_coef: 0.015 → 0.003`, `112` envs / `14` workers, `419` updates, **0 faults**, `explained_var = +0.98`.
+- **Milestone checkpoint:** `runs/train/stage1a_multi_intent_v1/checkpoints/best.pt` (`u0419`).
+
+#### Triple Stationary Evaluation (`n = 400` each, disjoint seeds `10000 / 20000 / 30000`)
+
+| Suite | Before (`l1_mastery_v1`) | **After (`stage1a_multi_intent_v1` `u0419`)** | Hitless | Mean Dmg In (½♥) | Wrong Exit | Whiffs | Faults |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`nav_l1` (`seed=30000`)** | 16.5% | **95.5%** | **82.2%** | **0.21** | **0.0%** | **0.2** | 0 |
+| **`l1_combat` (`seed=20000`)** | 98.2% | **97.0%** | 69.5% | 0.40 | 0.8% | 3.8 | 0 |
+| **`goal0` (`seed=10000`)** | 83.8% | **85.5%** *(new high!)* | 46.5% | 1.26 | 0.8% | 4.8 | 0 |
+
+- **`nav_l1` per-archetype (`n = 400`):**
+  - `nav_goto_cave`: **100.0%** (`95.9%` hitless, `0.04` ½♥, `1.60 s`)
+  - `nav_goto_contested`: **98.8%** (`81.9%` hitless, `0.19` ½♥, `2.27 s`)
+  - `nav_exit_empty`: **94.0%** (`76.0%` hitless, `0.0%` wrong exit, `2.57 s`)
+  - `nav_exit_contested`: **93.1%** (`81.4%` hitless, `0.0%` wrong exit, `0.25` ½♥, `2.75 s`)
+  - `nav_goto_empty`: **92.3%** (`75.8%` hitless, `0.0%` wrong exit, `1.87 s`)
+- **`l1_combat` retention (`n = 400`):** `Aquamentus Bow = 100.0%`, `Aquamentus Melee = 100.0%`, `Stalfos = 98.7%`, `Blue Gel = 96.0%`, `Red Goriya = 95.9%`, `Wallmaster = 95.5%`, `Octorok = 94.3%`.
+- **`goal0` retention (`n = 400`):** `B0 = 96.0%`, `B1 = 92.4%`, `B2 = 82.4%`, `B3(Darknuts) = 77.4%`, `B4(Bosses/Spec) = 82.2%`.
+
+### First Unbroken Power-On Goal 1 "On-Rails" Playthrough Verification (`seeds 0..9`)
+
+Evaluated `stage1a_multi_intent_v1/checkpoints/best.pt` live from **console power-on (`0:0x77`)** driven by a simple scripted route emitting only `Intent.goto_point`, `Intent.exit_edge`, and `Intent.combat` (zero bombs, Wood Sword only: `0:0x77` → Sword Cave → 6 Overworld screens → Level 1 `1:0x73` → Keys in `1:0x72`, `1:0x74`, `1:0x53`, `1:0x45` → `1:0x63 → 1:0x53 → 1:0x52 → 1:0x42 → 1:0x43 → 1:0x44 → 1:0x45 → 1:0x35` Aquamentus → Heart Container → `1:0x36` Triforce → Overworld return to `0:0x77`):
+
+- **Result:** **5 / 10 (50%) complete unbroken Goal 1 clears** (start → Triforce → back to `0:0x77`, median **143.8 s** / fastest **132.9 s**); **8 / 10 (80%) reached Aquamentus (`1:0x35`)**; **6 / 10 (60%) beat Aquamentus and entered the Triforce room (`1:0x36`)**.
+- **Verified full-run replay (`recordings/`):**
+  - `recordings/stage1a_on_rails_goal1_full_run.json` (`seed = 0`, `2,140` decisions, `141.8 s`, finishes back at `0:0x77` with **`8/8` full HP**, `verify: ok = True`, `sig = 98ae0d5f877aa6f5`, playable with live NES APU audio via `loz-harness view recordings/`).

@@ -28,6 +28,8 @@ from loz_harness.constants import (
     ADDR_OBJ_Y,
     ADDR_PARTIAL_HEARTS,
     ADDR_ROOM_ID,
+    ADDR_SELECTED_ITEM,
+    ADDR_SWORD_ANIM,
     ADDR_SWORD_BLOCKED,
     ADDR_SWORD_BLOCKED_LONG,
     ENEMY_BLUE_GEL,
@@ -55,6 +57,8 @@ from loz_harness.constants import (
     TILE_OPEN_DOOR,
     TILE_WALKABLE,
     TILE_WALL,
+    WEAPON_BOMB_B,
+    WEAPON_BOOMERANG_B,
     WEAPON_SWORD_A,
 )
 from loz_harness.grid import DOOR_CELLS, DOOR_TYPE_BOMB, DOOR_TYPE_WALL, compute_goal_grid, extract_fair_grid_and_exits
@@ -367,17 +371,88 @@ def test_goal0_bucket_discovery_and_beam_deprived_loadout() -> None:
     sub_full = 0
     n = 1000
     for _ in range(n):
-        hp, containers, ov = sample_goal0_loadout(rng)
+        hp, containers, ov, intent = sample_goal0_loadout(rng, state_name="1_53s_0")
         assert 1 <= hp <= 2 * containers
         assert ov["sword"] == 1
+        assert not (intent.allow_b_item and intent.allow_bombs)
         if hp < 2 * containers:
             sub_full += 1
     # Target is 75% sub-full HP
     assert 0.70 <= (sub_full / n) <= 0.80
 
+    # Level 3 states receive realistic White Sword + 5-6 containers
+    hp3, c3, ov3, _ = sample_goal0_loadout(rng, state_name="3_5bs_0")
+    assert ov3["sword"] == 2 and c3 in (5, 6) and 1 <= hp3 <= 2 * c3
+
     task = Goal0CombatTask()
     sc = task.scenario(rng, 0, 0)
     assert sc.state is not None
+
+
+def test_cortex_weapon_authorization_and_equipped_only_masking() -> None:
+    ram = _blank_ram()
+    ram[ADDR_INV_WOOD_BOOMERANG] = 1
+    ram[ADDR_INV_BOMBS] = 4
+    ram[ADDR_SELECTED_ITEM] = 0  # Boomerang equipped
+
+    ext = DirectEngineExtractor()
+    # Boomerang equipped & allowed, bombs disallowed -> only Boomerang (+Sword/None) unmasked
+    obs_boom = ext.extract(
+        ram, np.ones(4, dtype=bool), Intent.combat(allow_b_item=True, allow_bombs=False), 0.0, True
+    )
+    assert bool(obs_boom["allow_weapon"][WEAPON_BOOMERANG_B]) is True
+    assert bool(obs_boom["allow_weapon"][WEAPON_BOMB_B]) is False
+
+    # Cortex disables B-items -> Boomerang masked out
+    obs_no_b = ext.extract(
+        ram, np.ones(4, dtype=bool), Intent.combat(allow_b_item=False, allow_bombs=False), 0.0, False
+    )
+    assert bool(obs_no_b["allow_weapon"][WEAPON_BOOMERANG_B]) is False
+    assert bool(obs_no_b["allow_weapon"][WEAPON_BOMB_B]) is False
+
+    # Switch equipped slot to Bombs ($656 = 1), combat bombs still False -> Bomb masked out
+    ram[ADDR_SELECTED_ITEM] = 1
+    obs_bomb_blocked = ext.extract(
+        ram, np.ones(4, dtype=bool), Intent.combat(allow_b_item=True, allow_bombs=False), 0.0, False
+    )
+    assert bool(obs_bomb_blocked["allow_weapon"][WEAPON_BOMB_B]) is False
+    assert bool(obs_bomb_blocked["allow_weapon"][WEAPON_BOOMERANG_B]) is False
+
+    # Cortex authorizes combat bombs (or BOMB_POINT) -> Bomb unmasked, Boomerang remains masked
+    obs_bomb_ok = ext.extract(
+        ram, np.ones(4, dtype=bool), Intent.combat(allow_b_item=False, allow_bombs=True), 0.0, False
+    )
+    assert bool(obs_bomb_ok["allow_weapon"][WEAPON_BOMB_B]) is True
+    assert bool(obs_bomb_ok["allow_weapon"][WEAPON_BOOMERANG_B]) is False
+
+    obs_bomb_pt = ext.extract(ram, np.ones(4, dtype=bool), Intent.bomb_point(128.0, 96.0), 0.0, False)
+    assert bool(obs_bomb_pt["allow_weapon"][WEAPON_BOMB_B]) is True
+
+
+def test_sword_whiff_tracking_penalizes_empty_air_swings_only() -> None:
+    ram = _blank_ram()
+    ram[ADDR_OBJ_ID + 1] = ENEMY_STALFOS
+    ram[ADDR_OBJ_HEALTH + 1] = 0x20
+
+    tracker = PrivilegedTracker()
+    tracker.on_reset(ram)
+
+    # Whiff: sword swings, finishes with 0 damage dealt -> sword_whiffs = 1.0
+    ram_swing = ram.copy()
+    ram_swing[ADDR_SWORD_ANIM] = 1
+    s1 = tracker.on_step(ram_swing, Intent.combat(), sword_active_4f=True)
+    assert s1.events[EVENT_NAMES.index("sword_whiffs")] == 0.0
+    s2 = tracker.on_step(ram, Intent.combat(), sword_active_4f=False)
+    assert s2.events[EVENT_NAMES.index("sword_whiffs")] == 1.0
+
+    # Hit: sword swings, deals 1.0 damage, finishes -> sword_whiffs = 0.0
+    ram_hit = ram_swing.copy()
+    ram_hit[ADDR_OBJ_HEALTH + 1] = 0x10
+    tracker.on_step(ram_hit, Intent.combat(), sword_active_4f=True)
+    ram_after = ram.copy()
+    ram_after[ADDR_OBJ_HEALTH + 1] = 0x10
+    s4 = tracker.on_step(ram_after, Intent.combat(), sword_active_4f=False)
+    assert s4.events[EVENT_NAMES.index("sword_whiffs")] == 0.0
 
 
 def test_masked_baseline_policies_respect_action_masks() -> None:

@@ -75,6 +75,7 @@ from .constants import (
     ENEMY_ZORA,
     EXIT_FEATURES,
     EXIT_SLOTS,
+    GAMEPLAY_START_Y,
     GRID_COLS,
     GRID_ROWS,
     HOSTILE_FEATURES,
@@ -151,6 +152,7 @@ EVENT_NAMES = (
     "exited_room",
     "sword_gained",
     "keys_gained",
+    "sword_whiffs",
 )
 
 PROBE_NAMES = (
@@ -168,6 +170,10 @@ PROBE_NAMES = (
     "location",
     "in_cave",
     "sword_blocked",
+    "link_x",
+    "link_y",
+    "goal_val",
+    "nav_mode",
 )
 
 
@@ -249,11 +255,15 @@ def compute_fair_action_masks(
     ram: np.ndarray,
     move_mask_4: np.ndarray,
     just_exited_cave: bool = False,
+    intent: Intent | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute strictly fair ``(allow_move[5], allow_weapon[6])`` masks.
 
-    ``allow_weapon[SWORD_A]`` deliberately stays UNMASKED during an invisible Bubble curse
-    (``$4C`` / ``$52E``) to maintain 100% plug-and-play Vision parity.
+    - ``allow_weapon[SWORD_A]`` deliberately stays UNMASKED during an invisible Bubble curse
+      (``$4C`` / ``$52E``) to maintain 100% plug-and-play Vision parity.
+    - B-item slots are strictly gated to the **currently equipped NES B-item** (``$656``) AND
+      Cortex authorization flags (``intent.allow_b_item`` / ``intent.allow_bombs`` /
+      ``IntentMode.BOMB_POINT``). The Cerebellum never presses ``START`` to swap inventory.
     """
     allow_move = np.zeros(5, dtype=np.bool_)
     allow_move[MOVE_IDLE] = True
@@ -292,6 +302,11 @@ def compute_fair_action_masks(
 
     boom_anim = int(ram[ADDR_BOOMERANG_ANIM])
     arrow_anim = int(ram[ADDR_ARROW_ANIM])
+    sel_slot = int(ram[ADDR_SELECTED_ITEM])
+
+    active_intent = intent if intent is not None else Intent.combat()
+    bombs_authorized = (active_intent.mode == IntentMode.BOMB_POINT) or bool(active_intent.allow_bombs)
+    b_item_authorized = bool(active_intent.allow_b_item)
 
     allow_weapon = np.zeros(6, dtype=np.bool_)
     allow_weapon[WEAPON_NONE] = True
@@ -299,19 +314,29 @@ def compute_fair_action_masks(
     allow_weapon[WEAPON_SWORD_A] = (
         link_can_act and (sword_tier > 0) and (int(ram[ADDR_SWORD_ANIM]) == 0)
     )
-    allow_weapon[WEAPON_BOMB_B] = link_can_act and (bombs > 0) and bomb_slot_ok
+    allow_weapon[WEAPON_BOMB_B] = (
+        (sel_slot == 1) and bombs_authorized and link_can_act and (bombs > 0) and bomb_slot_ok
+    )
     allow_weapon[WEAPON_BOOMERANG_B] = (
-        link_can_act and has_boomerang and ((boom_anim == 0) or ((boom_anim & 0x80) != 0))
+        (sel_slot == 0)
+        and b_item_authorized
+        and link_can_act
+        and has_boomerang
+        and ((boom_anim == 0) or ((boom_anim & 0x80) != 0))
     )
     allow_weapon[WEAPON_ARROW_B] = (
-        link_can_act
+        (sel_slot == 2)
+        and b_item_authorized
+        and link_can_act
         and has_bow
         and has_arrows
         and (rupees > 0)
         and ((arrow_anim == 0) or ((arrow_anim & 0x80) != 0))
     )
     allow_weapon[WEAPON_CANDLE_B] = (
-        link_can_act
+        (sel_slot == 4)
+        and b_item_authorized
+        and link_can_act
         and (candle_tier > 0)
         and ((s10 == 0) or (s11 == 0))
         and (candle_tier >= 2 or int(ram[ADDR_HAS_USED_CANDLE]) == 0)
@@ -685,7 +710,10 @@ class DirectEngineExtractor:
 
         # 5. Fair action masks
         allow_move, allow_weapon = compute_fair_action_masks(
-            ram, move_mask_4, just_exited_cave=just_exited_cave
+            ram,
+            move_mask_4,
+            just_exited_cave=just_exited_cave,
+            intent=intent,
         )
 
         # 6. Fair HUD minimap cursor (Hippocampus ONLY — excluded from ControlNet!)
@@ -805,6 +833,9 @@ class PrivilegedTracker:
         self._prev_sword_blocked: int = 0
         self._bomb_blast_active: list[bool] = [False, False]
         self._bomb_blast_dealt: list[float] = [0.0, 0.0]
+        self._sword_swing_active: bool = False
+        self._sword_swing_dealt: float = 0.0
+        self._sword_beam_fired: bool = False
 
     @staticmethod
     def _location_tuple(ram: np.ndarray) -> tuple[int, int, bool]:
@@ -814,7 +845,12 @@ class PrivilegedTracker:
         in_sub = mode in (MODE_CAVE, MODE_SHORTCUT_CAVE, MODE_CELLAR)
         return (level, room, in_sub)
 
-    def on_reset(self, ram: np.ndarray) -> PrivilegedSnapshot:
+    def on_reset(
+        self,
+        ram: np.ndarray,
+        intent: Intent | None = None,
+        goal_grid: np.ndarray | None = None,
+    ) -> PrivilegedSnapshot:
         self.reset_state()
         self._loc = self._location_tuple(ram)
         eff_hp, living, slots = compute_effective_enemy_hp(ram)
@@ -831,15 +867,33 @@ class PrivilegedTracker:
         self._prev_sword_blocked = int(ram[ADDR_SWORD_BLOCKED_LONG]) | int(ram[ADDR_SWORD_BLOCKED])
         return PrivilegedSnapshot(
             events=np.zeros(len(EVENT_NAMES), dtype=np.float32),
-            probe=self._build_probe(ram, eff_hp, living),
+            probe=self._build_probe(ram, eff_hp, living, intent=intent, goal_grid=goal_grid),
             kills_by_enemy_type={},
         )
 
-    def _build_probe(self, ram: np.ndarray, eff_hp: float, living: int) -> np.ndarray:
+    def _build_probe(
+        self,
+        ram: np.ndarray,
+        eff_hp: float,
+        living: int,
+        *,
+        intent: Intent | None = None,
+        goal_grid: np.ndarray | None = None,
+    ) -> np.ndarray:
         hp_half, max_hp_half = decode_hearts_half(ram)
         mode = int(ram[ADDR_MODE])
         in_sub = 1.0 if mode in (MODE_CAVE, MODE_SHORTCUT_CAVE, MODE_CELLAR) else 0.0
         blocked = 1.0 if (int(ram[ADDR_SWORD_BLOCKED_LONG]) != 0 or int(ram[ADDR_SWORD_BLOCKED]) != 0) else 0.0
+        lx = int(ram[ADDR_OBJ_X])
+        ly = int(ram[ADDR_OBJ_Y])
+        nav_mode = 0.0 if (intent is None or intent.mode == IntentMode.COMBAT) else 1.0
+        goal_val = 0.0
+        if goal_grid is not None and nav_mode > 0.5:
+            r0 = max(0, min(GRID_ROWS - 1, (ly - GAMEPLAY_START_Y) // 8))
+            c0 = max(0, min(GRID_COLS - 1, lx // 8))
+            r1 = min(GRID_ROWS, r0 + 2)
+            c1 = min(GRID_COLS, c0 + 2)
+            goal_val = float(goal_grid[r0:r1, c0:c1].max())
         return np.array(
             [
                 eff_hp,
@@ -856,6 +910,10 @@ class PrivilegedTracker:
                 float(int(ram[ADDR_ROOM_ID]) & 0x7F),
                 in_sub,
                 blocked,
+                float(lx),
+                float(ly),
+                goal_val,
+                nav_mode,
             ],
             dtype=np.float32,
         )
@@ -866,6 +924,8 @@ class PrivilegedTracker:
         intent: Intent,
         shield_blocks: int = 0,
         bubble_touched_4f: bool = False,
+        sword_active_4f: bool = False,
+        goal_grid: np.ndarray | None = None,
     ) -> PrivilegedSnapshot:
         loc = self._location_tuple(ram)
         exited_room = loc != self._loc
@@ -886,6 +946,9 @@ class PrivilegedTracker:
             self._cum_damage_dealt = 0.0
             self._bomb_blast_active = [False, False]
             self._bomb_blast_dealt = [0.0, 0.0]
+            self._sword_swing_active = False
+            self._sword_swing_dealt = 0.0
+            self._sword_beam_fired = False
         else:
             if eff_hp < self._prev_eff_hp:
                 damage_dealt = self._prev_eff_hp - eff_hp
@@ -924,6 +987,21 @@ class PrivilegedTracker:
                 self._bomb_blast_active[idx] = False
                 self._bomb_blast_dealt[idx] = 0.0
 
+        sword_whiffs = 0.0
+        sword_anim_now = int(ram[ADDR_SWORD_ANIM])
+        beam_now = int(ram[ADDR_OBJ_ID + SLOT_BEAM])
+        if sword_active_4f or sword_anim_now != 0:
+            self._sword_swing_active = True
+            self._sword_swing_dealt += damage_dealt
+            if beam_now != 0:
+                self._sword_beam_fired = True
+        if self._sword_swing_active and sword_anim_now == 0:
+            if self._sword_swing_dealt <= 0.0 and not self._sword_beam_fired and not exited_room:
+                sword_whiffs = 1.0
+            self._sword_swing_active = False
+            self._sword_swing_dealt = 0.0
+            self._sword_beam_fired = False
+
         keys = int(ram[ADDR_INV_KEYS])
         keys_gained = max(0, keys - self._prev_keys)
         sword = int(ram[ADDR_INV_SWORD])
@@ -956,11 +1034,12 @@ class PrivilegedTracker:
                 1.0 if exited_room else 0.0,
                 sword_gained,
                 float(keys_gained),
+                sword_whiffs,
             ],
             dtype=np.float32,
         )
         return PrivilegedSnapshot(
             events=events,
-            probe=self._build_probe(ram, eff_hp, living),
+            probe=self._build_probe(ram, eff_hp, living, intent=intent, goal_grid=goal_grid),
             kills_by_enemy_type=kills_by_type,
         )
