@@ -469,3 +469,39 @@ def test_masked_baseline_policies_respect_action_masks() -> None:
             for i in range(2):
                 assert obs["allow_move"][i, act[i, 0]]
                 assert obs["allow_weapon"][i, act[i, 1]]
+
+
+def test_push_block_goal_grid_seeds_opposite_approach_face() -> None:
+    from loz_harness.constants import GAMEPLAY_START_Y, TILE_BLOCK
+
+    grid = np.full((22, 32), TILE_WALKABLE, dtype=np.uint8)
+    # Place a 2x2 interior block at rows 10..11, cols 12..13 (matching Level 1 room 1:0x22 west block)
+    grid[10:12, 12:14] = TILE_BLOCK
+    bx = float(13 * 8)                 # 104 px (inside cols 12..13)
+    by = float(GAMEPLAY_START_Y + 11 * 8)  # 144 px (inside rows 10..11)
+
+    # Pushing N must seed South face (row 12, cols 12..13) == 1.0, NOT North face (row 9) or East face (col 14)
+    gg_n = compute_goal_grid(grid, Intent.push_block(bx, by, "N"))
+    assert gg_n[12, 12] == pytest.approx(1.0)
+    assert gg_n[12, 13] == pytest.approx(1.0)
+    assert gg_n[9, 12] < gg_n[12, 12]
+    assert gg_n[10, 14] < gg_n[12, 12]
+    assert gg_n[10, 12] == 0.0  # impassable block interior is not seeded
+
+    # Pushing S must seed North face (row 9, cols 12..13) == 1.0
+    gg_s = compute_goal_grid(grid, Intent.push_block(bx, by, "S"))
+    assert gg_s[9, 12] == pytest.approx(1.0)
+    assert gg_s[9, 13] == pytest.approx(1.0)
+    assert gg_s[12, 12] < gg_s[9, 12]
+
+    # Pushing E must seed West face (rows 10..11, col 11) == 1.0
+    gg_e = compute_goal_grid(grid, Intent.push_block(bx, by, "E"))
+    assert gg_e[10, 11] == pytest.approx(1.0)
+    assert gg_e[11, 11] == pytest.approx(1.0)
+    assert gg_e[10, 14] < gg_e[10, 11]
+
+    # Pushing W must seed East face (rows 10..11, col 14) == 1.0
+    gg_w = compute_goal_grid(grid, Intent.push_block(bx, by, "W"))
+    assert gg_w[10, 14] == pytest.approx(1.0)
+    assert gg_w[11, 14] == pytest.approx(1.0)
+    assert gg_w[10, 11] < gg_w[10, 14]
