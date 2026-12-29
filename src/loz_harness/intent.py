@@ -153,15 +153,20 @@ class Intent:
         cls,
         tx: float,
         ty: float,
+        direction: str | None = None,
         *,
         allow_b_item: bool = False,
         allow_bombs: bool = True,
         equip_b_item: str | None = "bomb",
     ) -> Intent:
+        d = direction.upper() if direction is not None else None
+        if d is not None and d not in DIR_NAME_TO_IDX:
+            raise ValueError(f"Unknown bomb wall direction {direction!r}")
         return cls(
             mode=IntentMode.BOMB_POINT,
             tx=float(tx),
             ty=float(ty),
+            direction=d,
             allow_b_item=allow_b_item,
             allow_bombs=allow_bombs,
             equip_b_item=equip_b_item,

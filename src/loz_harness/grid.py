@@ -274,6 +274,55 @@ def compute_goal_grid(
                     seeds.append((r, GRID_COLS - 1))
             if not seeds:
                 seeds = [(10, GRID_COLS - 1), (11, GRID_COLS - 1)]
+    elif intent.mode == IntentMode.PUSH_BLOCK and intent.direction in ("N", "S", "W", "E"):
+        col = int(max(0, min(GRID_COLS - 1, int(intent.tx) // 8)))
+        row = int(max(0, min(GRID_ROWS - 1, (int(intent.ty) - GAMEPLAY_START_Y) // 8)))
+        # Locate the 2x2 block metatile containing (row, col) (or nearest adjacent TILE_BLOCK)
+        block_cells: list[tuple[int, int]] = []
+        anchor: tuple[int, int] | None = None
+        if grid[row, col] == TILE_BLOCK:
+            anchor = (row, col)
+        else:
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    nr, nc = row + dr, col + dc
+                    if 0 <= nr < GRID_ROWS and 0 <= nc < GRID_COLS and grid[nr, nc] == TILE_BLOCK:
+                        anchor = (nr, nc)
+                        break
+                if anchor is not None:
+                    break
+        if anchor is not None:
+            r0 = anchor[0] & ~1
+            c0 = anchor[1] & ~1
+            for rr in range(r0, min(GRID_ROWS, r0 + 2)):
+                for cc in range(c0, min(GRID_COLS, c0 + 2)):
+                    if grid[rr, cc] == TILE_BLOCK:
+                        block_cells.append((rr, cc))
+        if not block_cells:
+            block_cells = [(row, col)]
+        r_min = min(r for r, _ in block_cells)
+        r_max = max(r for r, _ in block_cells)
+        c_min = min(c for _, c in block_cells)
+        c_max = max(c for _, c in block_cells)
+
+        # Seed walkable tiles immediately on the OPPOSITE face so Link walks around to push in `direction`
+        d = intent.direction
+        if d == "N":
+            cand = [(r_max + 1, c) for c in range(c_min, c_max + 1)]
+        elif d == "S":
+            cand = [(r_min - 1, c) for c in range(c_min, c_max + 1)]
+        elif d == "W":
+            cand = [(r, c_max + 1) for r in range(r_min, r_max + 1)]
+        else:  # "E"
+            cand = [(r, c_min - 1) for r in range(r_min, r_max + 1)]
+
+        for ar, ac in cand:
+            if 0 <= ar < GRID_ROWS and 0 <= ac < GRID_COLS:
+                t = int(grid[ar, ac])
+                if t in (TILE_WALKABLE, TILE_OPEN_DOOR, TILE_STAIRS_CAVE) or (has_ladder and t == TILE_WATER):
+                    seeds.append((ar, ac))
+        if not seeds:
+            seeds.append((row, col))
     else:
         col = int(max(0, min(GRID_COLS - 1, int(intent.tx) // 8)))
         row = int(max(0, min(GRID_ROWS - 1, (int(intent.ty) - GAMEPLAY_START_Y) // 8)))

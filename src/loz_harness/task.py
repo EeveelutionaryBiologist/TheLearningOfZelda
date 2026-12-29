@@ -1431,6 +1431,287 @@ class L2L3FocusTask(CombatTaskBase):
         return base
 
 
+class PushBombTask(CombatTaskBase):
+    """Directional ``PUSH_BLOCK`` (N/S/W/E) & ``BOMB_POINT`` (intact walls + interior) training/eval task.
+
+    - ``push_block_N/S/W/E`` (60%): balanced across all 4 cardinal directions on ``1_22c``, ``1_22e``,
+      ``5_06c``, ``5_06w`` (N/S/E) and ``states/1_42_cleared.state`` (N/S/W/E, weighted so W is equally
+      represented). Succeeds ONLY when the target 2x2 block lands in the exact commanded direction;
+      pushing in any wrong direction terminates immediately as failure.
+    - ``bomb_point_wall`` / ``bomb_point_interior`` (40%): intact bombable dungeon walls (``1_53s`` N,
+      ``1_44w`` S, ``2_1es`` E, ``3_5bs`` E, ``3_4cs`` E) plus interior/wall bomb targets in calm rooms
+      (``1_73s``, ``1_36w``, ``1_22c``, ``1_42_cleared``) covering all 4 cardinal walls.
+    """
+
+    name = "push_bomb"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        max_decisions: int = 240,
+        adaptive: bool = False,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.states_dir = states_dir
+        self.max_decisions = int(max_decisions)
+        self.adaptive = bool(adaptive)
+
+        states_root = Path(__file__).resolve().parents[2] / "states"
+        local_1_42_all = [
+            str(p)
+            for p in (
+                states_root / "1_42_cleared.state",
+                states_root / "1_42_cleared_nw.state",
+                states_root / "1_42_cleared_ne.state",
+                states_root / "1_42_cleared_se.state",
+            )
+            if p.exists()
+        ]
+        self._local_1_42: str | None = local_1_42_all[0] if local_1_42_all else None
+
+        # Push specs: (archetype, state_list, tx, ty, direction)
+        push_entries: dict[str, list[tuple[list[str], float, float, str]]] = {
+            "push_N": [],
+            "push_S": [],
+            "push_W": [],
+            "push_E": [],
+        }
+        for pfx in ("1_22c", "1_22e", "5_06c", "5_06w"):
+            sts = discover_states_for_prefix(pfx, states_dir=states_dir)
+            if sts:
+                for d in ("N", "S", "E"):
+                    push_entries[f"push_{d}"].append((sts, 96.0, 136.0, d))
+        if local_1_42_all:
+            # Add all 4 spawn quadrants (SW, NW, NE, SE) across all 4 push directions (N, S, W, E)
+            # weighted 2x so approaching from the opposite side of a block is thoroughly practiced!
+            for d in ("N", "S", "W", "E"):
+                push_entries[f"push_{d}"].append((local_1_42_all, 112.0, 136.0, d))
+                push_entries[f"push_{d}"].append((local_1_42_all, 112.0, 136.0, d))
+
+        # Intact bombable dungeon walls: (state_list, tx, ty, wall_dir)
+        bomb_wall_entries: list[tuple[list[str], float, float, str]] = []
+        for pfx, tx, ty, bdir in (
+            ("1_53s", 120.0, 88.0, "N"),
+            ("1_44w", 120.0, 196.0, "S"),
+            ("2_1es", 216.0, 141.0, "E"),
+            ("3_5bs", 216.0, 141.0, "E"),
+            ("3_4cs", 216.0, 141.0, "E"),
+        ):
+            sts = discover_states_for_prefix(pfx, states_dir=states_dir)
+            if sts:
+                bomb_wall_entries.append((sts, tx, ty, bdir))
+
+        # General interior & 4-wall bomb points in calm rooms
+        bomb_open_entries: list[tuple[list[str], float, float, str | None]] = []
+        calm_specs: list[tuple[str, list[tuple[float, float]]]] = [
+            ("1_73s", [(120.0, 141.0), (64.0, 141.0), (184.0, 141.0), (120.0, 100.0)]),
+            ("1_36w", [(48.0, 93.0), (48.0, 189.0), (192.0, 189.0)]),
+            ("1_22c", [(48.0, 141.0), (192.0, 141.0), (120.0, 88.0), (120.0, 196.0)]),
+        ]
+        for pfx, pts in calm_specs:
+            sts = discover_states_for_prefix(pfx, states_dir=states_dir)
+            if sts:
+                for tx, ty in pts:
+                    bomb_open_entries.append((sts, tx, ty, None))
+        if self._local_1_42 is not None:
+            for tx, ty in ((32.0, 141.0), (216.0, 141.0), (120.0, 88.0), (120.0, 196.0)):
+                bomb_open_entries.append(([self._local_1_42], tx, ty, None))
+
+        raw_buckets: list[tuple[str, float, list[tuple[str, list[str], float, float, str | None]]]] = []
+        for d in ("N", "S", "W", "E"):
+            ent = push_entries[f"push_{d}"]
+            if ent:
+                raw_buckets.append(
+                    (f"push_{d}", 0.15, [("push", sts, tx, ty, bdir) for sts, tx, ty, bdir in ent])
+                )
+        if bomb_wall_entries:
+            raw_buckets.append(
+                ("bomb_wall", 0.22, [("bomb", sts, tx, ty, bdir) for sts, tx, ty, bdir in bomb_wall_entries])
+            )
+        if bomb_open_entries:
+            raw_buckets.append(
+                ("bomb_point", 0.18, [("bomb", sts, tx, ty, bdir) for sts, tx, ty, bdir in bomb_open_entries])
+            )
+
+        self._resolved = raw_buckets
+        total_w = sum(w for _, w, _ in raw_buckets)
+        self._probs = np.array([w / total_w for _, w, _ in raw_buckets], dtype=np.float64)
+        self._bucket_map = {bname: entries for bname, _, entries in raw_buckets}
+        self.selector: ProbabilisticSelector | None = (
+            ProbabilisticSelector(
+                [b for b, _, _ in raw_buckets],
+                base_priors=[w / total_w for _, w, _ in raw_buckets],
+            )
+            if self.adaptive and raw_buckets
+            else None
+        )
+        self.num_archetypes = len(raw_buckets)
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        if self.selector is not None:
+            bname = self.selector.next(rng)
+            entries = self._bucket_map[bname]
+        else:
+            idx = int(rng.choice(len(self._resolved), p=self._probs))
+            bname, _, entries = self._resolved[idx]
+
+        kind, sts, tx, ty, bdir = entries[int(rng.integers(0, len(entries)))]
+        st_name = sts[int(rng.integers(0, len(sts)))]
+        st_label = Path(st_name).stem
+
+        if kind == "push":
+            assert bdir is not None
+            max_c = 4
+            hp_half = int(rng.integers(4, 9))
+            overrides = {
+                "sword": 1,
+                "bombs": 0,
+                "regular_boomerang": 0,
+                "magic_boomerang": 0,
+            }
+            intent = Intent.push_block(tx, ty, bdir, allow_b_item=False, allow_bombs=False)
+            primary = f"push_{bdir}_{st_label}"
+        else:
+            max_c = 5
+            hp_half = int(rng.integers(5, 11))
+            overrides = {
+                "sword": 2,
+                "bombs": 8,
+                "bomb_max": 8,
+                "regular_boomerang": 0,
+                "magic_boomerang": 0,
+            }
+            intent = Intent.bomb_point(tx, ty, direction=bdir, allow_b_item=False, allow_bombs=True, equip_b_item="bomb")
+            primary = f"bomb_{bdir or 'pt'}_{st_label}"
+
+        return Scenario(
+            name=f"{bname}:{st_label}",
+            state=st_name,
+            health_half=hp_half,
+            max_containers=max_c,
+            ram_overrides=overrides,
+            max_decisions=self.max_decisions,
+            no_damage_decisions=0,
+            end_on=("death", "goal_reached", "exited_room"),
+            initial_intent=intent,
+            archetype=bname,
+            primary_enemy=primary,
+        )
+
+    def on_episode_end(self, episode: EpisodeResult) -> None:
+        if self.selector is None:
+            return
+        bname = str(episode.scenario.get("archetype", ""))
+        if bname in self._bucket_map:
+            self.selector.record(
+                bname,
+                success=bool(episode.success),
+                health_lost=float(episode.events.get("damage_taken", 0.0)) > 0.0,
+            )
+
+    def describe(self) -> dict[str, Any]:
+        base = super().describe()
+        base.update({
+            "adaptive": self.adaptive,
+            "buckets": [b for b, _, _ in self._resolved],
+            "max_decisions": self.max_decisions,
+        })
+        return base
+
+
+class Stage1bMultiIntentTask(CombatTaskBase):
+    """Unified multi-intent mastery: 35% push_bomb + 35% l2_l3_combat + 15% l1_combat + 15% nav_l1."""
+
+    name = "stage1b_multi_intent"
+    version = 1
+
+    def __init__(
+        self,
+        *,
+        reward_cfg: RewardConfig | None = None,
+        gamma: float | None = None,
+        states_dir: Path | None = None,
+        pb_weight: float = 0.35,
+        l23_weight: float = 0.35,
+        l1_weight: float = 0.15,
+        nav_weight: float = 0.15,
+        max_decisions: int = 600,
+        nav_max_decisions: int = 240,
+        no_damage_decisions: int = 300,
+        adaptive: bool = False,
+    ) -> None:
+        super().__init__(reward_cfg=reward_cfg, gamma=gamma)
+        self.adaptive = bool(adaptive)
+        self.pb_task = PushBombTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=nav_max_decisions,
+            adaptive=adaptive,
+        )
+        self.l23_task = L2L3CombatTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+        )
+        self.l1_task = L1CombatTask(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=max_decisions,
+            no_damage_decisions=no_damage_decisions,
+            adaptive=adaptive,
+            allow_4_containers=True,
+        )
+        self.nav_task = NavL1Task(
+            reward_cfg=self.reward_cfg,
+            states_dir=states_dir,
+            max_decisions=nav_max_decisions,
+            no_damage_decisions=0,
+            adaptive=adaptive,
+        )
+        w = np.array([float(pb_weight), float(l23_weight), float(l1_weight), float(nav_weight)], dtype=np.float64)
+        self._mix_probs = w / w.sum()
+        self._subtasks = (self.pb_task, self.l23_task, self.l1_task, self.nav_task)
+        self.num_archetypes = (
+            self.pb_task.num_archetypes
+            + len(self.l23_task._resolved)
+            + len(self.l1_task._resolved)
+            + len(self.nav_task._resolved)
+        )
+
+    def scenario(self, rng: np.random.Generator, env_index: int, episode_index: int) -> Scenario:
+        idx = int(rng.choice(4, p=self._mix_probs))
+        return self._subtasks[idx].scenario(rng, env_index, episode_index)
+
+    def on_episode_end(self, episode: EpisodeResult) -> None:
+        arch = str(episode.scenario.get("archetype", ""))
+        if arch.startswith(("push_", "bomb_")):
+            self.pb_task.on_episode_end(episode)
+        elif arch.startswith(("L2_", "L3_")):
+            self.l23_task.on_episode_end(episode)
+        elif arch.startswith("L1_"):
+            self.l1_task.on_episode_end(episode)
+        elif arch.startswith("nav_"):
+            self.nav_task.on_episode_end(episode)
+
+    def describe(self) -> dict[str, Any]:
+        base = super().describe()
+        base.update({
+            "adaptive": self.adaptive,
+            "mix_probs": [round(float(x), 3) for x in self._mix_probs],
+            "pb_buckets": self.pb_task.num_archetypes,
+            "l23_rooms": len(self.l23_task._rooms),
+            "l1_rooms": len(self.l1_task._rooms),
+            "nav_rooms": len(self.nav_task._rooms),
+        })
+        return base
+
+
 def make_task(
     name: str,
     *,
@@ -1524,6 +1805,10 @@ def make_task(
         return L2L3CombatTask(reward_cfg=reward_cfg, **kwargs)
     if key in ("l2_l3_focus",):
         return L2L3FocusTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("push_bomb", "stage1b_push_bomb"):
+        return PushBombTask(reward_cfg=reward_cfg, **kwargs)
+    if key in ("stage1b_multi_intent", "stage1b"):
+        return Stage1bMultiIntentTask(reward_cfg=reward_cfg, **kwargs)
     if key in ("l1_combat", "l1"):
         return L1CombatTask(reward_cfg=reward_cfg, **kwargs)
     if key in ("goal0_l1_focus", "l1_focus"):

@@ -15,6 +15,11 @@ import numpy as np
 
 from .constants import (
     ACTION_NVEC,
+    GAMEPLAY_START_Y,
+    GRID_COLS,
+    GRID_ROWS,
+    PLAYFIELD_HEIGHT,
+    PLAYFIELD_Y_OFFSET,
     REASON_DEATH,
     REASON_EXITED_ROOM,
     REASON_FAULT,
@@ -25,6 +30,8 @@ from .constants import (
     REASON_TIME_LIMIT,
     REASON_TRIFORCE,
     REASONS,
+    SPRITE_WPN_BOMB_BLAST,
+    TILE_BLOCK,
 )
 from .intent import Intent, IntentMode
 from .obs import EVENT_NAMES, PROBE_NAMES, zobs_v1_gym_space
@@ -71,6 +78,15 @@ def _exit_matches_direction(
     return False
 
 
+_PUSH_DIR_OFFSET = {
+    "N": (-2, 0),
+    "S": (2, 0),
+    "W": (0, -2),
+    "E": (0, 2),
+}
+_DIR_TO_EXIT_SLOT = {"N": 0, "S": 1, "W": 2, "E": 3}
+
+
 def _evaluate_end(
     outcome: StepOutcome,
     scenario: Scenario,
@@ -78,6 +94,8 @@ def _evaluate_end(
     decisions_since_damage: int = 0,
     intent: Intent | None = None,
     prev_loc: tuple[int, int, int] | None = None,
+    init_grid: np.ndarray | None = None,
+    init_exits: np.ndarray | None = None,
 ) -> tuple[bool, bool, int]:
     """Return ``(terminated, truncated, reason_idx)`` for one stepped environment."""
     end_on = scenario.end_on
@@ -108,6 +126,48 @@ def _evaluate_end(
                     or events[EVENT_NAMES.index("triforce_gained")] > 0.5
                 ):
                     return True, False, REASON_GOAL_REACHED
+        elif intent.mode == IntentMode.PUSH_BLOCK and not exited and intent.direction in _PUSH_DIR_OFFSET:
+            g = outcome.obs["grid"]
+            r0 = max(0, min(GRID_ROWS - 2, ((int(intent.ty) - GAMEPLAY_START_Y) // 8) & ~1))
+            c0 = max(0, min(GRID_COLS - 2, (int(intent.tx) // 8) & ~1))
+            origin_was_block = True if init_grid is None else bool(np.all(init_grid[r0 : r0 + 2, c0 : c0 + 2] == TILE_BLOCK))
+            origin_cleared = origin_was_block and (not bool(np.all(g[r0 : r0 + 2, c0 : c0 + 2] == TILE_BLOCK)))
+            if origin_cleared:
+                dr, dc = _PUSH_DIR_OFFSET[intent.direction]
+                tr0, tc0 = r0 + dr, c0 + dc
+                if 0 <= tr0 <= GRID_ROWS - 2 and 0 <= tc0 <= GRID_COLS - 2:
+                    was_empty = True if init_grid is None else (not bool(np.all(init_grid[tr0 : tr0 + 2, tc0 : tc0 + 2] == TILE_BLOCK)))
+                    if was_empty and bool(np.all(g[tr0 : tr0 + 2, tc0 : tc0 + 2] == TILE_BLOCK)):
+                        return True, False, REASON_GOAL_REACHED
+                # Check if pushed in a WRONG cardinal direction -> immediate failure!
+                for od, (odr, odc) in _PUSH_DIR_OFFSET.items():
+                    if od == intent.direction:
+                        continue
+                    or0, oc0 = r0 + odr, c0 + odc
+                    if 0 <= or0 <= GRID_ROWS - 2 and 0 <= oc0 <= GRID_COLS - 2:
+                        was_empty = True if init_grid is None else (not bool(np.all(init_grid[or0 : or0 + 2, oc0 : oc0 + 2] == TILE_BLOCK)))
+                        if was_empty and bool(np.all(g[or0 : or0 + 2, oc0 : oc0 + 2] == TILE_BLOCK)):
+                            return True, False, REASON_EXITED_ROOM
+        elif intent.mode == IntentMode.BOMB_POINT and not exited:
+            ex = outcome.obs["exits"]
+            if intent.direction in _DIR_TO_EXIT_SLOT:
+                slot = _DIR_TO_EXIT_SLOT[intent.direction]
+                was_open = False if init_exits is None else bool(init_exits[slot, 4] > 0.5)
+                if (not was_open) and bool(ex[slot, 4] > 0.5):
+                    return True, False, REASON_GOAL_REACHED
+            else:
+                init_bombed = 0 if init_exits is None else int((init_exits[:4, 4] > 0.5).sum())
+                if int((ex[:4, 4] > 0.5).sum()) > init_bombed:
+                    return True, False, REASON_GOAL_REACHED
+                # General interior/wall bomb target: bomb blast active within 26 px of (tx, ty)
+                wpns = outcome.obs["weapons"]
+                wmask = outcome.obs["weapon_mask"]
+                for wi in range(len(wmask)):
+                    if bool(wmask[wi]) and int(round(float(wpns[wi, 0]))) == SPRITE_WPN_BOMB_BLAST:
+                        bx = float(wpns[wi, 10]) * 256.0
+                        by = float(wpns[wi, 11]) * float(PLAYFIELD_HEIGHT) + float(PLAYFIELD_Y_OFFSET)
+                        if ((bx - intent.tx) ** 2 + (by - intent.ty) ** 2) <= 26.0 ** 2:
+                            return True, False, REASON_GOAL_REACHED
 
     if events[EVENT_NAMES.index("room_cleared")] > 0.5 and "room_clear" in end_on:
         return True, False, REASON_ROOM_CLEAR
@@ -157,6 +217,8 @@ class _LocalSlot:
         self.actions: list[list[int]] = []
         self.decisions_since_damage: int = 0
         self.prev_loc: tuple[int, int, int] = (0, 0, 0)
+        self.init_grid: np.ndarray | None = None
+        self.init_exits: np.ndarray | None = None
 
     def do_reset(self, scenario: Scenario, seed: int) -> dict[str, Any]:
         self.scenario = scenario
@@ -179,6 +241,8 @@ class _LocalSlot:
             )
             self.last_obs = out.obs
             self.last_rgb_4f = out.rgb_4f
+            self.init_grid = out.obs["grid"].copy()
+            self.init_exits = out.obs["exits"].copy()
             pr = out.privileged.probe
             self.prev_loc = (int(pr[10]), int(pr[11]), int(pr[12]))
             return {
@@ -232,6 +296,8 @@ class _LocalSlot:
                 self.decisions_since_damage,
                 intent=self.intent,
                 prev_loc=self.prev_loc,
+                init_grid=self.init_grid,
+                init_exits=self.init_exits,
             )
             pr = out.privileged.probe
             self.prev_loc = (int(pr[10]), int(pr[11]), int(pr[12]))

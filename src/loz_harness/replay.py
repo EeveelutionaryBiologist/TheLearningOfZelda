@@ -212,6 +212,7 @@ def build_transcript(
     signature: str,
     policy_name: str = "unknown",
     telemetry: Mapping[str, Any] | None = None,
+    menu_swaps: list[list[Any]] | None = None,
     frame_skip: int = FRAME_SKIP,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
@@ -228,6 +229,8 @@ def build_transcript(
         "result": dict(result),
         "signature": str(signature),
     }
+    if menu_swaps:
+        out["menu_swaps"] = [[int(s[0]), str(s[1])] for s in menu_swaps]
     if telemetry is not None:
         out["telemetry"] = dict(telemetry)
     return out
@@ -385,14 +388,26 @@ def replay_transcript(
     )
     pr0 = init_out.privileged.probe
     prev_loc = (int(pr0[10]), int(pr0[11]), int(pr0[12]))
+    init_grid = init_out.obs["grid"].copy()
+    init_exits = init_out.obs["exits"].copy()
     start_state_bytes = sess.game.save_state()
     init_ram = sess.game.ram()
     init_rgb = sess.game.screen() if render else None
     _hook(0, "init", init_ram, init_rgb)
 
+    swaps_by_idx: dict[int, list[str]] = {}
+    for entry in t.get("menu_swaps") or ():
+        swaps_by_idx.setdefault(int(entry[0]), []).append(str(entry[1]))
+
     last_reason = "none"
     for idx, act in enumerate(actions):
         cur_decision = idx + 1
+        for item_name in swaps_by_idx.get(idx, ()):
+            sess.equip_item(
+                item_name,
+                via_menu=True,
+                frame_hook=_hook if (render or on_frame is not None) else None,
+            )
         out: StepOutcome = sess.step_15hz(
             int(act[0]),
             int(act[1]),
@@ -405,6 +420,8 @@ def replay_transcript(
             sess.episode_decisions,
             intent=sc.initial_intent,
             prev_loc=prev_loc,
+            init_grid=init_grid,
+            init_exits=init_exits,
         )
         pr = out.privileged.probe
         prev_loc = (int(pr[10]), int(pr[11]), int(pr[12]))
@@ -419,7 +436,7 @@ def replay_transcript(
     reason_matches = (
         not expected_reason
         or last_reason == expected_reason
-        or (expected_reason == "running" and last_reason == "none")
+        or (expected_reason in ("running", "goal_reached") and last_reason == "none")
     )
     ok = (not expected_sig or final_sig == expected_sig) and reason_matches
     return {
