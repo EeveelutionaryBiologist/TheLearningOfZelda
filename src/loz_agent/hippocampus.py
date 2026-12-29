@@ -412,9 +412,11 @@ def _detect_interior_blocks(grid: np.ndarray) -> list[tuple[int, int, float, flo
                 for ar, ac in adj
             )
             if has_walk:
-                cx = float((c0 + 1) * 8)
-                cy = float(GAMEPLAY_START_Y + (r0 + 1) * 8)
-                blocks.append((r0, c0, cx, cy))
+                # Use NES sprite top-left (c0*8, 56+r0*8) to match Link's top-left (px, py)
+                # with zero horizontal/vertical bias on all 4 push faces.
+                bx = float(c0 * 8)
+                by = float(GAMEPLAY_START_Y + r0 * 8)
+                blocks.append((r0, c0, bx, by))
     return blocks
 
 

@@ -300,9 +300,10 @@ class AlgorithmicCortex:
                 if dist_s > 64.0:
                     continue
                 if abs(dx_s) >= abs(dy_s):
-                    # West/East of stairs -> push N or S (prefer West-side block first)
+                    # West/East of stairs -> push N or S (prefer cardinally aligned West block first)
                     dirs = ("N", "S")
-                    pri = 0.0 if dx_s > 0 else 10.0
+                    aligned = abs(dy_s) <= 8.0
+                    pri = (0.0 if aligned else 6.0) + (0.0 if dx_s > 0 else 10.0)
                 else:
                     dirs = ("W", "E")
                     pri = 15.0
@@ -900,6 +901,7 @@ class TwoLayerPolicy:
         device: str | torch.device = "cpu",
         deterministic: bool = False,
         reset_hidden_on_room: bool = True,
+        reset_hidden_on_intent_change: bool = True,
         cortex_name: str | None = None,
         cerebellum_name: str | None = None,
     ) -> None:
@@ -910,6 +912,7 @@ class TwoLayerPolicy:
         self.hippocampus = hippocampus if hippocampus is not None else Hippocampus()
         self.deterministic = bool(deterministic)
         self.reset_hidden_on_room = bool(reset_hidden_on_room)
+        self.reset_hidden_on_intent_change = bool(reset_hidden_on_intent_change)
         self.cortex_name = cortex_name or type(cortex).__name__
         self.cerebellum_name = cerebellum_name or "ControlNet"
         self.telemetry = TelemetryRecorder(
@@ -965,8 +968,11 @@ class TwoLayerPolicy:
         if trigger is not None:
             snap = self.hippocampus.snapshot()
             dec = self.cortex.plan(snap, trigger)
+            prev_mode = self.intent.mode
             self.hippocampus.record_plan(dec.intent, trigger, notes=dec.notes)
             self.intent = dec.intent
+            if self.reset_hidden_on_intent_change and dec.intent.mode != prev_mode:
+                self._hidden = self.cerebellum.initial_hidden(1, device=self.device)
             self.last_decision = dec
             self.cortex_calls += 1
             self.trigger_counts[trigger.value] = self.trigger_counts.get(trigger.value, 0) + 1
