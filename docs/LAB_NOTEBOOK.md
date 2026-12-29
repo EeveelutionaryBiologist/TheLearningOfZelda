@@ -653,3 +653,44 @@ Baseline `stage1a_multi_intent_v1_zobs_v1.pt` scored `78.0%` on `l2_l3_combat` (
 - Using the exact opposite-face geodesic seeding in `grid.py` with **zero additional training**, `l2_l3_combat_v1` + `AlgorithmicCortex` achieved:
   - **West diamond block pushed (`N`/`S`, never jamming East):** **`10 / 10` (100.0%)**
   - **Descended into Bow cellar (`1:0x7f`):** **`9 / 10` (90.0%)**
+
+---
+
+## Entry 15 — 2026-12-29: Strict Directional `PUSH_BLOCK` (4×4 Quadrant Mastery) & `BOMB_POINT` Fine-Tune (`stage1b_multi_intent_v1`)
+
+### Root-Cause Diagnosis From Replay Inspection
+
+- Replay review of `1:0x42` (`PUSH_BLOCK N`) showed Link arriving on the South face, pressing `N` for 2 decisions (NES Zelda 1 requires ~16–20 continuous frames / 4–5 decisions), then sidestepping East and pushing **West**.
+- Three compounding causes fixed structurally:
+  1. **Block origin alignment (`src/loz_agent/hippocampus.py`):** Switched `_detect_interior_blocks` from block center `((c0+1)*8, 56+(r0+1)*8)` to NES sprite top-left `(c0*8, 56+r0*8)` to match Link's top-left `(px, py)` with zero horizontal/vertical bias on all 4 push faces.
+  2. **GRU reset on mid-room intent transitions (`src/loz_agent/cortex.py`):** Added `reset_hidden_on_intent_change=True` in `TwoLayerPolicy` so `COMBAT → PUSH_BLOCK / GOTO_POINT / EXIT_EDGE` switches clear stale combat hidden state cleanly.
+  3. **Explicit `PUSH_BLOCK` (strict directional) & `BOMB_POINT` training (`vec_env.py`, `intent.py`, `replay.py`, `task.py`):**
+     - `_evaluate_end` verifies exact 2×2 block displacement `(r0, c0) → (dr0, dc0)` for `PUSH_BLOCK` (`REASON_GOAL_REACHED` on exact direction; immediate `REASON_EXITED_ROOM` failure on any wrong-direction push) and intact bomb-wall opening (`exits[slot, 4]`) / blast proximity (`≤ 26 px`) for `BOMB_POINT`.
+     - Added `PushBombTask` (`push_bomb`, `seed=50000`) covering all 4 push directions (`N/S/W/E`) from **all 4 spawn quadrants (`SW, NW, NE, SE`)** around `states/1_42_cleared*.state` plus `1_22c/e` & `5_06c/w`, alongside intact bomb walls (`1_53s N`, `1_44w S`, `2_1es / 3_5bs / 3_4cs E`) and 4-wall/interior bomb targets.
+     - Added `Stage1bMultiIntentTask` (`stage1b_multi_intent`: `35% push_bomb + 35% l2_l3_combat + 15% l1_combat + 15% nav_l1`).
+     - Verified **48 / 48** unit & live tests passing (`uv run --offline pytest -v`).
+
+### Training Progression & Archived Checkpoint (`checkpoints/stage1b_multi_intent_v1_zobs_v1.pt`)
+
+- **Zero-shot baseline (`l2_l3_combat_v1`, `push_bomb`, `n=200`):** `25.5%` overall (`push_W = 0.0%` with `100%` wrong-direction push, `push_E = 33.3%`, `push_S = 35.9%`, `push_N = 67.6%`, `bomb_wall = 14.8%`, `bomb_point = 3.8%`).
+- **`stage1b_push_bomb_v1` (`4.45M` dec, 23m 49s, warm-started from `l2_l3_combat_v1`):** `push_bomb = 99.2%`, `l2_l3_combat = 95.2%`, `nav_l1 = 96.2%`, `l1_combat = 95.8%`, `goal0 = 88.0%`. Catch: from unseen NE spawn in `1:0x42`, `PUSH_BLOCK N` still bumped the North face (`S=9/10`).
+- **`stage1b_push_bomb_v2` (`2.18M` dec, 11m 36s, 4-quadrant polish from `v1`):** Archived as **`checkpoints/stage1b_multi_intent_v1_zobs_v1.pt`** (`3.26 MB` weights-only, `804,396` params, `0` faults, `0` menu frames).
+
+#### 5-Suite Stationary Evaluation (`n = 400` each = `2,000` episodes, disjoint seeds `10000..50000`)
+
+| Suite | Before (`l2_l3_combat_v1`) | **`stage1b_multi_intent_v1` (`v2 u0154`, `n=400`)** | Hitless | Exit / Wrong-Dir | Faults |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`push_bomb` (`seed=50000`)** | 25.5% | **99.2%** *(N:98% S:99% W:100% E:100% Wall:99% Pt:100%)* | **97.5%** | **0.8%** | 0 |
+| **`l2_l3_combat` (`seed=40000`)** | 95.5% | **96.8%** *(new high! Manhandla: 88%, Darknut: 96%)* | **68.5%** | **0.2%** | 0 |
+| **`nav_l1` (`seed=30000`)** | 95.5% | **96.2%** *(new high!)* | **86.2%** | **0.0%** | 0 |
+| **`l1_combat` (`seed=20000`)** | 93.8% | **94.5%** | **75.2%** | 2.0% | 0 |
+| **`goal0` (`seed=10000`)** | 87.8% | **89.8%** *(new high! B0:98.7% B2:81.4% B4:95.8%)* | **62.7%** | **1.2%** | 0 |
+
+#### Strict 4-Quadrant × 4-Direction Push Verification (`1:0x42`, 5 trials each = `80` episodes)
+
+- **`SW`: `N=5/5, S=5/5, W=5/5, E=5/5`** | **`NW`: `N=5/5, S=5/5, W=5/5, E=5/5`** | **`NE`: `N=5/5, S=5/5, W=5/5, E=5/5`** | **`SE`: `N=5/5, S=5/5, W=5/5, E=5/5`** → **`80 / 80 (100.0%)` exact directional match!**
+
+#### Autonomous (Off-Rails) Goal 1 Benchmark (`n = 10` seeds, `power_on=True`)
+
+- **Reached Aquamentus:** **`10 / 10 (100.0%)`** | **Full Goal 1 Clear + Return to `0:0x77`:** **`9 / 10 (90.0%)`** (`0` timeouts, `1` boss death on `seed=7`; median clear **`2,346` dec / `155.4 s`**, mean **`78.8`** Cortex calls).
+- **Verified Autonomous Replay:** `recordings/goal1_autonomous_verified.json` (`seed=4`, `2,277` dec / `150.8 s`, `77` Cortex calls, `verify: ok = True`, `sig = 24a117848cacf678`) — explicitly verified `1:0x42` (`d=1530→1558`): **`commanded = PUSH_BLOCK N` → `ACTUAL_PUSH = N`**!
