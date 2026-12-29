@@ -613,3 +613,43 @@ Baseline `stage1a_multi_intent_v1_zobs_v1.pt` scored `78.0%` on `l2_l3_combat` (
 ### Cortex Design Note (From On-Rails Replay Review)
 
 - **Mid-combat tactical pickup interrupts (Clock / Stopwatch, Hearts, Fairies, Bombs):** Waiting until `room_clear` to collect drops wastes **Clock (`0x21`)** (which freezes all remaining enemies in the current room) and lets mid-fight **Hearts (`0x22`)**, **Fairies (`0x23`)**, and **Bomb drops (`0x00`)** despawn (~8.5 s NES lifetime). Because `zobs_v1["pickups"]` already exposes dropped items with exact `sprite_id = 0x80 + item_id` and `(abs_x, abs_y)` and `ControlNet` already scores `96.4%` on `nav_goto_contested`, **Cortex** should issue a brief `GOTO_POINT(px, py)` interrupt during `COMBAT` for high-priority drops (Clock when `≥ 2` enemies remain; Fairy/Heart when hurt or 1–2 half-hearts from Sword Beams; Bombs when below reserve) and immediately resume `COMBAT` once collected or despawned.
+
+---
+
+## Entry 14 — 2026-12-29: `Hippocampus` + `AlgorithmicCortex` + `PUSH_BLOCK` Geodesic Seeding — Autonomous (Off-Rails) Goal 1 Achieved (`9/10`, `0` Deaths)!
+
+### Architecture Delivered (Strictly Fair `zobs_v1` + `hud_map`)
+
+1. **`PUSH_BLOCK` Opposite-Face Geodesic Seeding (`src/loz_harness/grid.py`):**
+   - Updated `compute_goal_grid` so `IntentMode.PUSH_BLOCK` locates the target `2×2` `TILE_BLOCK` metatile and seeds ONLY walkable cells on the **opposite pushing face** (`S` face for `dir="N"`, `N` face for `dir="S"`, `E` face for `dir="W"`, `W` face for `dir="E"`), routing Link around the block instead of jamming it from the wrong side.
+2. **`Hippocampus` (`src/loz_agent/hippocampus.py`):**
+   - Strictly fair persistent multi-layer world graph (`overworld`, `dungeon@0x<row><col>`, `cave`/`cellar` sub-nodes inferred purely from fair `hud_map`, `exits`, and `grid` — zero privileged RAM).
+   - Tracks Overworld split border spans (`EXIT_EDGE(dir, span)`), room clear status (`cleared_all_enemies`) with a 6-decision (`0.40 s`) post-clear settle window so delayed room drops and shutters materialize cleanly, interior `2×2` push-block candidates + unreachable stairs detection, fair Triforce-warp detection, `ObjectiveLedger` structured context retention, BotA-compatible `drain_memory_events()`, and `render_room_ascii` / `render_world_ascii` for future LLM Cortices.
+   - 9 event-driven `WakeTrigger`s including mid-combat `HIGH_VALUE_DROP` (Clock, Fairy, Heart, Bomb) and `PICKUP_APPEARED`.
+3. **`AlgorithmicCortex` & `TwoLayerPolicy` (`src/loz_agent/cortex.py`, `src/loz_harness/replay.py`):**
+   - Strictly fair `Cortex` protocol + `AlgorithmicCortex` v1 with **zero hardcoded dungeon layouts**: Overworld BFS toward optional manual-style dungeon hint `(7, 3)` + Sword cave acquisition + Triforce BFS return to `0:0x77`; Dungeon BFS + Compass Triforce homing (unlocking doors toward `(tri_col, tri_row)` first when `keys > 0`), mid-combat tactical drop preemption, Wallmaster & combat-stall escape, cleared-room `PUSH_BLOCK` solver, and `TwoLayerPolicy` + `run_two_layer_episode` with `TelemetryRecorder` logging and deterministic `menu_swaps` replay verification.
+   - Verified **47 / 47** unit & live emulator tests passing (`uv run --offline pytest -v`, `6.11 s`).
+
+### Autonomous (Off-Rails) Goal 1 Benchmark (`power_on=True`, `0:0x77` → Sword → Level 1 → Triforce → Return to `0:0x77`)
+
+- **Policy:** `AlgorithmicCortex` + `Hippocampus` + `checkpoints/l2_l3_combat_v1_zobs_v1.pt` (stochastic, `reset_hidden_on_room=True`, `seed = 0..9`, `max_decisions = 5000`).
+
+| Metric (`n = 10` seeds) | Result | Notes |
+| :--- | ---: | :--- |
+| **Wood Sword Acquired (`0:0x77` cave)** | **10 / 10 (100.0%)** | Zero swordless dungeon entries |
+| **Entered Level 1 (`0:0x37`)** | **10 / 10 (100.0%)** | Fair Overworld BFS (8 OW screens visited) |
+| **Map / Compass / Boomerang** | **10 / 10 (100.0%)** | Collected via fair Dungeon BFS + delayed drop detection |
+| **Reached & Beat Aquamentus (`1:0x35`)** | **9 / 10 (90.0%)** | 1 timeout (`seed=7` stalled in `1:0x33` water maze) |
+| **Collected Triforce (`1:0x36`)** | **9 / 10 (90.0%)** | Navigated U-wall enclosure + detected fair Triforce warp |
+| **Returned to Start (`0:0x77`) — Full Goal 1!** | **9 / 10 (90.0%)** | Fair BFS back across explored Overworld graph |
+| **Deaths** | **0 / 10 (0.0%)** | Zero deaths across all 10 full power-on runs |
+| **Median Full Clear Time** | **2,466 dec (163.4 s)** | Fastest: `2,253 dec` (`149.1 s`, `seed=4`); `74.4` Cortex calls/run |
+
+- **Verified Full Autonomous Replay (`recordings/`):**
+  - `recordings/goal1_autonomous_verified.json` (`seed=4`, `2,253` decisions / `149.1 s`, `72` Cortex calls, `verify: ok = True`, `sig = 86dbcdff51598876`, full Cortex thoughts/reasons & Hippocampus memory writes viewable in `loz-harness view recordings/`).
+
+### Zero-Shot `PUSH_BLOCK` Live Probe (`1_22c_0` Bow Diamond, `n = 10` seeds)
+
+- Using the exact opposite-face geodesic seeding in `grid.py` with **zero additional training**, `l2_l3_combat_v1` + `AlgorithmicCortex` achieved:
+  - **West diamond block pushed (`N`/`S`, never jamming East):** **`10 / 10` (100.0%)**
+  - **Descended into Bow cellar (`1:0x7f`):** **`9 / 10` (90.0%)**
