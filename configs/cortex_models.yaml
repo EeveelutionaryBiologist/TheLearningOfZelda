@@ -1,0 +1,69 @@
+# Supported local LLM registry & defaults for TheLearningOfZelda Cortex v2 (Ollama backend).
+#
+# Model identity lives strictly in this config (never baked into Cortex / TwoLayerPolicy code).
+
+defaults:
+  base_url: null            # null -> $OLLAMA_HOST or http://localhost:11434
+  temperature: 0.0
+  num_ctx: 8192             # headroom for multi-layer Overworld + Dungeon graphs without overflow
+  num_predict: 256
+  think: false
+  think_on_stall: false
+  max_think_stalls_per_room: 2
+  think_num_predict: 1536
+  timeout_s: 120.0          # generous budget for 26B-27B cold model load
+  max_retries: 1
+  include_room_map: true
+  room_map_mode: "on_stall" # "always" | "on_stall" | "never"
+  include_world_map: true
+  include_notes: true
+  context_mode: "structured" # "structured" | "minimal" | "no_outcomes"
+  prompt_preset: "vague"     # "vague" | "guided"
+  vision_mode: "off"         # "off" | "on_enter" | "always" (--cortex-vision enables "on_enter")
+  vision_scale: 1            # 1 = native 256x240, 2 = 2x nearest-neighbor 512x480
+  vision_crop_playfield: false
+  history_turns: 0           # 0 = stateless snapshot-per-call; >0 = rolling multi-turn chat
+  keep_alive: "10m"
+  cerebellum_device: "cpu"   # leaves 100% of RTX 4090 VRAM free for 26B-27B Q4_K_M weights + KV
+
+models:
+  gemma4-26b-a4b:
+    ollama_model: "gemma4:26b"
+    supports_vision: true
+    ollama_tag_patterns:
+      - "gemma4:26b*"
+      - "gemma4*a4b*"
+      - "gemma*26b*"
+    think: false
+    think_on_stall: false
+    num_ctx: 8192
+    num_predict: 256
+    timeout_s: 120.0
+    notes: "MoE 26B total / 4B active Q4_K_M (~18 GB VRAM, fast decode, native vision)"
+
+  qwen-27b:
+    ollama_model: "qwen3.8:27b"
+    supports_vision: true
+    ollama_tag_patterns:
+      - "qwen3.8:27b*"
+      - "qwen3.5:27b*"
+      - "qwen*27b*"
+    think: false
+    think_on_stall: true
+    num_ctx: 8192
+    num_predict: 256
+    timeout_s: 120.0
+    notes: "Dense 27B Q4_K_M capability ceiling; selective think on STALLED, native vision"
+
+  glm-4.7-flash:
+    ollama_model: "GLM-4.7-flash:latest"
+    supports_vision: false
+    ollama_tag_patterns:
+      - "glm-4.7-flash*"
+      - "glm*flash*"
+    think: false
+    think_on_stall: false
+    num_ctx: 8192
+    num_predict: 256
+    timeout_s: 120.0
+    notes: "Lightweight fast contender (text-only)"
