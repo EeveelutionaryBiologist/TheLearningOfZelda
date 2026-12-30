@@ -61,11 +61,24 @@ _NOTES_SCHEMA_PROP: dict[str, Any] = {
 }
 
 
-def build_response_schema(*, include_notes: bool = True, enable_bomb_wall: bool = True) -> dict[str, Any]:
-    """Discriminated-union (``oneOf``) JSON Schema for Ollama structured decoding.
+def build_response_schema(
+    *,
+    include_notes: bool = True,
+    enable_bomb_wall: bool = True,
+    passable_dirs: Sequence[str] | None = None,
+    b_item_choices: Sequence[str] | None = None,
+    pickup_indices: Sequence[int] | None = None,
+    allow_enter_cave: bool = True,
+    block_count: int | None = None,
+    require_notes: bool = False,
+) -> dict[str, Any]:
+    """Discriminated-union (``oneOf``) JSON Schema for structured decoding.
 
     Placing ``reason`` first provides a concise micro-CoT before committing to ``action``.
-    Each variant enforces exact required fields so GBNF grammar never omits ``dir`` or ``index``.
+    When snapshot-derived action masks are provided (``passable_dirs``, ``b_item_choices``,
+    ``pickup_indices``, ``allow_enter_cave``, ``block_count``), illegal variants/directions
+    are pruned directly in the grammar—mirroring Cerebellum's fair ``allow_move`` mask
+    without adding any strategic rails.
     """
     def _variant(action_name: str, extra_props: dict[str, Any], extra_req: list[str]) -> dict[str, Any]:
         props: dict[str, Any] = {
@@ -73,43 +86,87 @@ def build_response_schema(*, include_notes: bool = True, enable_bomb_wall: bool 
             "action": {"const": action_name},
         }
         props.update(extra_props)
+        req = ["reason", "action", *extra_req]
         if include_notes:
             props["notes"] = dict(_NOTES_SCHEMA_PROP)
+            if require_notes:
+                req.append("notes")
         return {
             "type": "object",
             "properties": props,
-            "required": ["reason", "action", *extra_req],
+            "required": req,
             "additionalProperties": False,
         }
 
-    variants = [
+    b_choices = list(b_item_choices) if b_item_choices is not None else list(B_ITEM_CHOICES)
+    if not b_choices:
+        b_choices = ["none"]
+
+    variants: list[dict[str, Any]] = [
         _variant(
             "combat",
-            {"b_item": {"type": "string", "enum": list(B_ITEM_CHOICES)}},
+            {"b_item": {"type": "string", "enum": b_choices}},
             [],
         ),
-        _variant(
-            "exit_edge",
-            {
-                "dir": {"type": "string", "enum": list(DOOR_DIRS)},
-                "span_idx": {"type": "integer", "minimum": 0, "maximum": 3},
-            },
-            ["dir"],
-        ),
-        _variant(
-            "pickup",
-            {"index": {"type": "integer", "minimum": 0, "maximum": 7}},
-            ["index"],
-        ),
-        _variant("enter_cave", {}, []),
-        _variant(
-            "push_block",
-            {
-                "block_idx": {"type": "integer", "minimum": 0, "maximum": 7},
-                "dir": {"type": "string", "enum": list(DOOR_DIRS)},
-            },
-            ["block_idx", "dir"],
-        ),
+    ]
+
+    exit_dirs = list(DOOR_DIRS) if passable_dirs is None else list(passable_dirs)
+    if exit_dirs:
+        variants.append(
+            _variant(
+                "exit_edge",
+                {
+                    "dir": {"type": "string", "enum": exit_dirs},
+                    "span_idx": {"type": "integer", "minimum": 0, "maximum": 3},
+                },
+                ["dir"],
+            )
+        )
+
+    if pickup_indices is None:
+        variants.append(
+            _variant(
+                "pickup",
+                {"index": {"type": "integer", "minimum": 0, "maximum": 7}},
+                ["index"],
+            )
+        )
+    elif len(pickup_indices) > 0:
+        variants.append(
+            _variant(
+                "pickup",
+                {"index": {"type": "integer", "enum": [int(i) for i in pickup_indices]}},
+                ["index"],
+            )
+        )
+
+    if allow_enter_cave:
+        variants.append(_variant("enter_cave", {}, []))
+
+    if block_count is None:
+        variants.append(
+            _variant(
+                "push_block",
+                {
+                    "block_idx": {"type": "integer", "minimum": 0, "maximum": 7},
+                    "dir": {"type": "string", "enum": list(DOOR_DIRS)},
+                },
+                ["block_idx", "dir"],
+            )
+        )
+    elif block_count > 0:
+        variants.append(
+            _variant(
+                "push_block",
+                {
+                    "block_idx": {"type": "integer", "minimum": 0, "maximum": min(7, int(block_count) - 1)},
+                    "dir": {"type": "string", "enum": list(DOOR_DIRS)},
+                },
+                ["block_idx", "dir"],
+            )
+        )
+
+    variants.append(
         _variant(
             "goto_tile",
             {
@@ -117,13 +174,74 @@ def build_response_schema(*, include_notes: bool = True, enable_bomb_wall: bool 
                 "row": {"type": "integer", "minimum": 0, "maximum": GRID_ROWS - 1},
             },
             ["col", "row"],
-        ),
-    ]
+        )
+    )
     if enable_bomb_wall:
         variants.append(
             _variant("bomb_wall", {"dir": {"type": "string", "enum": list(DOOR_DIRS)}}, ["dir"])
         )
     return {"oneOf": variants}
+
+
+def _usable_b_items(snapshot: HippocampusSnapshot) -> list[str]:
+    """Fair list of currently usable ``b_item`` options from visible HUD/inventory."""
+    p = snapshot.player
+    out = ["none"]
+    if int(p.get("boomerang_tier", 0) or 0) > 0:
+        out.append("boomerang")
+    if int(p.get("bombs", 0) or 0) > 0:
+        out.append("bomb")
+    if bool(p.get("has_bow_arrows", False)) and int(p.get("rupees", 0) or 0) > 0:
+        out.append("arrow")
+    if int(p.get("candle_tier", 0) or 0) > 0:
+        out.append("candle")
+    return out
+
+
+def _collectible_pickup_indices(snapshot: HippocampusSnapshot) -> list[int]:
+    """Fair indices of currently collectible pickups in ``snapshot.current_pickups``."""
+    return [
+        idx
+        for idx, pk in enumerate(snapshot.current_pickups[:8])
+        if _pickup_block_reason(pk, snapshot) is None
+    ]
+
+
+def build_response_schema_for_snapshot(
+    snapshot: HippocampusSnapshot,
+    *,
+    include_notes: bool = True,
+    enable_bomb_wall: bool = True,
+    require_notes: bool = False,
+) -> dict[str, Any]:
+    """Build a strictly Vision-fair JSON Schema constrained to actions currently legal in ``snapshot``."""
+    rm = snapshot.current_room_mem
+    passable = _passable_doors(snapshot)
+    b_choices = _usable_b_items(snapshot)
+    pk_indices = _collectible_pickup_indices(snapshot)
+    can_enter = (
+        not snapshot.in_cave
+        and not snapshot.in_cellar
+        and rm.cave_xy is not None
+        and not rm.stairs_unreachable
+    )
+    blk_count = 0 if (snapshot.is_overworld or snapshot.in_cellar) else min(8, len(snapshot.current_blocks))
+    can_bomb = (
+        enable_bomb_wall
+        and not snapshot.in_cave
+        and not snapshot.in_cellar
+        and int(snapshot.player.get("bombs", 0) or 0) > 0
+    )
+    return build_response_schema(
+        include_notes=include_notes,
+        enable_bomb_wall=can_bomb,
+        passable_dirs=passable,
+        b_item_choices=b_choices,
+        pickup_indices=pk_indices,
+        allow_enter_cave=can_enter,
+        block_count=blk_count,
+        require_notes=require_notes,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -549,9 +667,17 @@ def _summarize_doors(snapshot: HippocampusSnapshot, *, include_landmarks: bool =
         if nb_loc is not None:
             nb_rm = snapshot.rooms.get(nb_loc)
             if nb_rm is not None:
-                st = "unvisited" if nb_rm.state == "seen" else (
-                    f"visited({nb_rm.visit_count}x, {'cleared' if nb_rm.cleared_all_enemies else 'uncleared'})"
-                )
+                if nb_rm.state == "seen":
+                    st = "unvisited"
+                else:
+                    v_bits = [f"{nb_rm.visit_count}x", "cleared" if nb_rm.cleared_all_enemies else "uncleared"]
+                    if nb_rm.warped_to_entrance_count > 0:
+                        v_bits.append(f"warped_to_entrance={nb_rm.warped_to_entrance_count}x")
+                    if nb_rm.dmg_taken_total > 0:
+                        v_bits.append(f"dmg={nb_rm.dmg_taken_total}")
+                    if nb_rm.stalls_total > 0:
+                        v_bits.append(f"stalls={nb_rm.stalls_total}")
+                    st = f"visited({', '.join(v_bits)})"
                 lm = ""
                 if include_landmarks and nb_rm.landmarks:
                     lm = f" landmarks={list(nb_rm.landmarks)}"
@@ -1090,7 +1216,8 @@ class OllamaCortex:
             self.config.prompt_preset,
             custom_prompt=self.config.system_prompt,
         )
-        schema = build_response_schema(
+        schema = build_response_schema_for_snapshot(
+            snapshot,
             include_notes=self.config.include_notes,
             enable_bomb_wall=self.config.enable_bomb_wall,
         )

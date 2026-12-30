@@ -255,6 +255,11 @@ class RoomMemory:
     has_locked_door: bool = False
     stairs_unreachable: bool = False
 
+    # Factual per-room episodic incident counters (strictly fair HUD / transition facts)
+    warped_to_entrance_count: int = 0
+    dmg_taken_total: int = 0
+    stalls_total: int = 0
+
     def to_summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "loc": [self.loc[0], self.loc[1], self.loc[2], self.loc[3]],
@@ -262,6 +267,12 @@ class RoomMemory:
             "visits": self.visit_count,
             "cleared": self.cleared_all_enemies,
         }
+        if self.warped_to_entrance_count > 0:
+            out["warps_to_entrance"] = int(self.warped_to_entrance_count)
+        if self.dmg_taken_total > 0:
+            out["dmg_taken"] = int(self.dmg_taken_total)
+        if self.stalls_total > 0:
+            out["stalls"] = int(self.stalls_total)
         if self.landmarks:
             out["landmarks"] = list(self.landmarks)
         if self.doors:
@@ -841,6 +852,7 @@ def build_macro_summary(
     locked_doors: list[str] = []
     shutter_rooms: list[str] = []
     unvisited_caves: list[str] = []
+    hazard_rooms: list[str] = []
     landmarks_index: list[str] = []
     portals: list[str] = []
 
@@ -855,6 +867,13 @@ def build_macro_summary(
             else:
                 if rm.saw_enemies and not rm.cleared_all_enemies:
                     uncleared.append(tag)
+                if rm.warped_to_entrance_count > 0 or rm.dmg_taken_total >= 4:
+                    h_bits: list[str] = [f"visits={rm.visit_count}"]
+                    if rm.warped_to_entrance_count > 0:
+                        h_bits.append(f"warped_to_entrance={rm.warped_to_entrance_count}x")
+                    if rm.dmg_taken_total > 0:
+                        h_bits.append(f"dmg={rm.dmg_taken_total}")
+                    hazard_rooms.append(f"{tag}({','.join(h_bits)})")
                 for d, info in rm.doors.items():
                     if info.get("present") and info.get("locked"):
                         locked_doors.append(f"{tag}:{d}")
@@ -897,6 +916,8 @@ def build_macro_summary(
         out["puzzle_or_shutter_rooms"] = shutter_rooms[:8]
     if unvisited_caves:
         out["unvisited_caves"] = unvisited_caves[:8]
+    if hazard_rooms:
+        out["hazard_rooms"] = hazard_rooms[:8]
     if landmarks_index:
         out["landmarks_in_layer"] = landmarks_index[:16]
     if portals:
@@ -1025,7 +1046,13 @@ class Hippocampus:
             gained.append("+triforce")
         return tuple(gained)
 
-    def _close_last_decision(self, trigger: WakeTrigger, *, triforce_warped: bool = False) -> None:
+    def _close_last_decision(
+        self,
+        trigger: WakeTrigger,
+        *,
+        triforce_warped: bool = False,
+        warped_to_entrance: bool = False,
+    ) -> None:
         """Close the most recent ``DecisionRecord`` with its observed outcome before waking Cortex."""
         if not self.recent_history:
             return
@@ -1040,6 +1067,8 @@ class Hippocampus:
 
         if triforce_warped:
             outcome = f"triforce_warp->({loc[1]},{loc[2]})"
+        elif warped_to_entrance:
+            outcome = f"warped_to_entrance({loc[1]},{loc[2]})"
         elif trigger == WakeTrigger.ROOM_ENTERED:
             if loc[3] in ("cave", "cellar"):
                 outcome = f"entered_{loc[3]}({loc[1]},{loc[2]})"
@@ -1423,6 +1452,26 @@ class Hippocampus:
                         dungeon=prev_loc[0],
                     )
 
+            # Detect non-adjacent dungeon warp back to entrance (e.g., Wallmaster grab)
+            warped_to_entrance = False
+            if (
+                prev_loc[0].startswith("dungeon@")
+                and new_loc[0] == prev_loc[0]
+                and prev_loc[3] == "main"
+                and new_loc[3] == "main"
+            ):
+                entrance_rm = self.ledger.dungeon_entrance_room.get(prev_loc[0])
+                manhattan = abs(new_loc[1] - prev_loc[1]) + abs(new_loc[2] - prev_loc[2])
+                if entrance_rm is not None and new_loc == entrance_rm and manhattan > 1:
+                    warped_to_entrance = True
+                    old_rm.warped_to_entrance_count += 1
+                    self._emit_memory(
+                        "warped_to_entrance",
+                        f"Warped from {prev_loc} back to dungeon entrance ({new_loc[1]:x},{new_loc[2]:x})",
+                        from_loc=list(prev_loc),
+                        count=old_rm.warped_to_entrance_count,
+                    )
+
             self.current_loc = new_loc
             if new_loc[0].startswith("dungeon@") and new_loc[3] == "main":
                 self.ledger.dungeon_entrance_room.setdefault(new_loc[0], new_loc)
@@ -1439,7 +1488,11 @@ class Hippocampus:
             self._prev_hp_half = int(self.player["hp_half"])
             self._prev_enemies_total = enemies_total
             self._prev_pickup_sig = self._pickup_sig(self.current_pickups)
-            self._close_last_decision(WakeTrigger.ROOM_ENTERED, triforce_warped=triforce_warped)
+            self._close_last_decision(
+                WakeTrigger.ROOM_ENTERED,
+                triforce_warped=triforce_warped,
+                warped_to_entrance=warped_to_entrance,
+            )
             self._emit_memory(
                 "room_enter",
                 f"Entered {new_loc[0]} ({new_loc[1]:x},{new_loc[2]:x}:{new_loc[3]}) "
@@ -1458,7 +1511,9 @@ class Hippocampus:
         # HP delta & damage spike
         hp_now = int(self.player["hp_half"])
         if self._prev_hp_half is not None and hp_now < self._prev_hp_half:
-            self._damage_since_cortex += self._prev_hp_half - hp_now
+            dmg_step = self._prev_hp_half - hp_now
+            self._damage_since_cortex += dmg_step
+            rm.dmg_taken_total += dmg_step
         self._prev_hp_half = hp_now
 
         # Enemy clear / appearance tracking
@@ -1548,6 +1603,7 @@ class Hippocampus:
         if trigger is None and self.active_intent is not None:
             if self._check_stalled(self.active_intent, enemies_total):
                 self._stalled_in_room.append(self._intent_tag(self.active_intent))
+                rm.stalls_total += 1
                 self._emit_memory(
                     "stall",
                     f"Stalled on {self._intent_tag(self.active_intent)}",

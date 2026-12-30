@@ -230,3 +230,82 @@ def test_cortex_vision_switch_modes_png_encoding_and_model_guard() -> None:
     pol.act(out0.obs, session=sess, frame=0, decision_idx=0)
     assert c_live.stats.images_sent == 1
     assert len(mock_live.calls[0]["messages"][-1]["images"]) == 1
+
+
+def test_dynamic_fair_schema_masking_and_room_incident_memory() -> None:
+    """Dynamic schema prunes illegal doors/pickups/actions; Hippocampus tracks Wallmaster warps & damage."""
+    from loz_agent.cortex_bench import _make_obs
+    from loz_agent.llm_cortex import build_response_schema_for_snapshot
+
+    # 1. Dynamic schema on Overworld (8,3): passable doors are N/S/W (NOT E), 0 bombs, no pickups, no cave
+    case_bridge = build_offline_cases()[3]
+    schema = build_response_schema_for_snapshot(case_bridge.snapshot)
+    variants = {v["properties"]["action"]["const"]: v for v in schema["oneOf"]}
+    assert variants["exit_edge"]["properties"]["dir"]["enum"] == ["N", "S", "W"]
+    assert variants["combat"]["properties"]["b_item"]["enum"] == ["none"]
+    assert "pickup" not in variants
+    assert "enter_cave" not in variants
+    assert "push_block" not in variants
+    assert "bomb_wall" not in variants
+
+    # 2. Room with NO passable doors (only closed shutter) omits exit_edge cleanly
+    hip = Hippocampus()
+    hip.observe(_make_obs(
+        is_ow=0, col=3, row=7, sword_tier=1,
+        doors={"N": (True, False, False, True)},
+        enemies=[],
+    ))
+    snap_locked = hip.snapshot()
+    variants_locked = {
+        v["properties"]["action"]["const"]: v
+        for v in build_response_schema_for_snapshot(snap_locked)["oneOf"]
+    }
+    assert "exit_edge" not in variants_locked
+    assert "combat" in variants_locked and "goto_tile" in variants_locked
+
+    # 3. Wallmaster non-adjacent warp back to entrance + damage tracking surfaced in DOORS_HERE & macro
+    hip = Hippocampus()
+    # Enter dungeon at (3,7), move to (4,4) -> (5,4), take 2 half-hearts dmg, then get warped to (3,7)
+    hip.observe(_make_obs(
+        is_ow=0, col=3, row=7, hp_half=6, max_hp_half=6,
+        doors={"N": (True, True, False, False)},
+    ))
+    hip.record_plan(Intent.exit_edge("N"), WakeTrigger.EPISODE_START)
+    hip.observe(_make_obs(
+        is_ow=0, col=4, row=4, hp_half=6, max_hp_half=6,
+        doors={"E": (True, True, False, False), "W": (True, True, False, False)},
+    ))
+    hip.record_plan(Intent.exit_edge("E"), WakeTrigger.ROOM_ENTERED)
+    hip.observe(_make_obs(
+        is_ow=0, col=5, row=4, hp_half=6, max_hp_half=6,
+        doors={"W": (True, True, False, False)},
+    ))
+    hip.record_plan(Intent.combat(), WakeTrigger.ROOM_ENTERED)
+    # Take 2 half-hearts damage in (5,4) -> wakes DAMAGE_SPIKE, Cortex continues combat
+    tr_dmg = hip.observe(_make_obs(
+        is_ow=0, col=5, row=4, hp_half=4, max_hp_half=6, fresh_room=False,
+        doors={"W": (True, True, False, False)},
+    ))
+    assert tr_dmg == WakeTrigger.DAMAGE_SPIKE
+    hip.record_plan(Intent.combat(), tr_dmg)
+    # Wallmaster warps Link non-adjacently back to dungeon entrance (3,7)
+    hip.observe(_make_obs(
+        is_ow=0, col=3, row=7, hp_half=4, max_hp_half=6, fresh_room=True,
+        doors={"N": (True, True, False, False)},
+    ))
+    snap_after_warp = hip.snapshot()
+    assert snap_after_warp.recent_history[-1].outcome == "warped_to_entrance(3,7)"
+    rm_54 = snap_after_warp.rooms[("dungeon@start", 5, 4, "main")]
+    assert rm_54.warped_to_entrance_count == 1
+    assert rm_54.dmg_taken_total == 2
+    assert any("(5,4)" in h and "warped_to_entrance=1x" in h for h in snap_after_warp.macro_summary.get("hazard_rooms", []))
+
+    # Return to (4,4) and verify DOORS_HERE warns about E -> (5,4) incident history
+    hip.record_plan(Intent.exit_edge("N"), WakeTrigger.ROOM_ENTERED)
+    hip.observe(_make_obs(
+        is_ow=0, col=4, row=4, hp_half=4, max_hp_half=6, fresh_room=True,
+        doors={"E": (True, True, False, False), "W": (True, True, False, False)},
+    ))
+    prompt = build_user_prompt(hip.snapshot(), WakeTrigger.ROOM_ENTERED)
+    assert "warped_to_entrance=1x" in prompt
+    assert "dmg=2" in prompt
