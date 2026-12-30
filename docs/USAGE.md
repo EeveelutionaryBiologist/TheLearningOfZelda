@@ -117,6 +117,9 @@ uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset g
 uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset guided --context-mode minimal     --seeds 0 1 2 3 4 --out runs/eval/cortex_v2/gemma4_minimal
 uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset guided --context-mode no_outcomes --seeds 0 1 2 3 4 --out runs/eval/cortex_v2/gemma4_no_outcomes
 uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset guided --context-mode structured --no-notes --seeds 0 1 2 3 4 --out runs/eval/cortex_v2/gemma4_no_notes
+
+# Milestone Rethink (game-agnostic deliberation + think=True on major item/layer/warp transitions)
+uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset guided --context-mode structured --rethink-on-milestone=true --seeds 0 1 2 3 4 --out runs/eval/cortex_v2/gemma4_rethink
 ```
 
 ### Conditional Vision Switch (`--cortex-vision`)

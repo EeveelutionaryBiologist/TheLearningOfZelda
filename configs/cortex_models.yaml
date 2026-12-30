@@ -10,6 +10,8 @@ defaults:
   think: false
   think_on_stall: false
   max_think_stalls_per_room: 2
+  rethink_on_milestone: false
+  rethink_use_think: true
   think_num_predict: 1536
   timeout_s: 120.0          # generous budget for 26B-27B cold model load
   max_retries: 1

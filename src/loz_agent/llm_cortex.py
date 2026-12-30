@@ -376,6 +376,8 @@ class OllamaConfig:
     think: bool | None = False
     think_on_stall: bool = False
     max_think_stalls_per_room: int = 2
+    rethink_on_milestone: bool = False
+    rethink_use_think: bool = True
     think_num_predict: int = 1536
     timeout_s: float = 120.0
     max_retries: int = 1
@@ -384,6 +386,7 @@ class OllamaConfig:
     include_world_map: bool = True
     include_notes: bool = True
     enable_bomb_wall: bool = True
+    constrain_schema_actions: bool = False  # if True, prunes schema enums/variants (warning: can silently coerce dir after reason!)
     context_mode: str = "structured"    # "structured" | "minimal" | "no_outcomes"
     prompt_preset: str = "vague"        # "vague" | "guided"
     vision_mode: str = "off"            # "off" | "on_enter" | "always"
@@ -418,9 +421,12 @@ class OllamaConfig:
             "num_predict": self.num_predict,
             "think": self.think,
             "think_on_stall": self.think_on_stall,
+            "rethink_on_milestone": bool(self.rethink_on_milestone),
+            "rethink_use_think": bool(self.rethink_use_think),
             "room_map_mode": self.room_map_mode,
             "include_world_map": self.include_world_map,
             "include_notes": self.include_notes,
+            "constrain_schema_actions": bool(self.constrain_schema_actions),
             "context_mode": self.context_mode,
             "prompt_preset": self.prompt_preset,
             "vision_mode": self.vision_mode,
@@ -588,7 +594,17 @@ def resolve_ollama_config(
         preset_name = model_spec
         entry = dict(models[model_spec] or {})
         merged["model"] = str(entry.get("ollama_model") or model_spec)
-        for k in ("think", "think_on_stall", "num_ctx", "num_predict", "timeout_s", "temperature", "supports_vision"):
+        for k in (
+            "think",
+            "think_on_stall",
+            "rethink_on_milestone",
+            "rethink_use_think",
+            "num_ctx",
+            "num_predict",
+            "timeout_s",
+            "temperature",
+            "supports_vision",
+        ):
             if k in entry:
                 merged[k] = entry[k]
     else:
@@ -787,6 +803,7 @@ def build_user_prompt(
     include_world_map: bool = True,
     include_notes: bool = True,
     has_image: bool = False,
+    milestone_rethink: Sequence[str] | None = None,
 ) -> str:
     """Format ``HippocampusSnapshot`` + ``WakeTrigger`` into a structured prompt.
 
@@ -822,14 +839,25 @@ def build_user_prompt(
 
     loc = snapshot.current_loc
     island_note = " [ON ISLAND]" if "island" in snapshot.current_room_mem.landmarks else ""
-    parts: list[str] = [
+    parts: list[str] = []
+    if milestone_rethink:
+        ev_str = ", ".join(str(e) for e in milestone_rethink)
+        parts.append(
+            f"MILESTONE_RETHINK (events: {ev_str}): A major progression, layer, or warp transition just occurred.\n"
+            "Before choosing your next action, step back and rethink your overall situation against the QUEST GOAL:\n"
+            "1. Identify what major objective or setback just happened, and what your NEW macro-objective is now.\n"
+            "2. Review your previous `notes` in STATE_JSON: discard any outdated instructions from the prior phase "
+            "and write a clear, updated progression plan in `notes` for this next phase."
+        )
+    passable_hdr = ", ".join(_passable_doors(snapshot)) or "none"
+    parts.extend([
         f"TRIGGER: {trigger.value} | LOCATION: {loc[0]} col={loc[1]} row={loc[2]} ({loc[3]}){island_note} "
         f"| LANDMARKS_HERE: {list(snapshot.current_room_mem.landmarks)}",
         f"ENEMIES_HERE:\n{_summarize_enemies(snapshot)}",
-        f"DOORS_HERE:\n{_summarize_doors(snapshot, include_landmarks=(not is_minimal))}",
+        f"DOORS_HERE (PASSABLE: {passable_hdr}):\n{_summarize_doors(snapshot, include_landmarks=(not is_minimal))}",
         f"PICKUPS_HERE:\n{_summarize_pickups(snapshot)}",
         f"CAVE_HERE:\n{_summarize_cave(snapshot)}",
-    ]
+    ])
 
     blocks_txt = _summarize_blocks(snapshot)
     if blocks_txt:
@@ -1111,6 +1139,7 @@ class OllamaCortexStats:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     images_sent: int = 0
+    milestone_rethinks: int = 0
     latencies_ms: list[float] = field(default_factory=list)
     last_http_error: str = ""
 
@@ -1123,6 +1152,7 @@ class OllamaCortexStats:
         self.prompt_tokens = 0
         self.completion_tokens = 0
         self.images_sent = 0
+        self.milestone_rethinks = 0
         self.latencies_ms.clear()
         self.last_http_error = ""
 
@@ -1144,6 +1174,7 @@ class OllamaCortexStats:
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "images_sent": self.images_sent,
+            "milestone_rethinks": self.milestone_rethinks,
             "latency_ms_mean": round(mean, 1),
             "latency_ms_p50": round(p50, 1),
             "latency_ms_p95": round(p95, 1),
@@ -1216,11 +1247,24 @@ class OllamaCortex:
             self.config.prompt_preset,
             custom_prompt=self.config.system_prompt,
         )
-        schema = build_response_schema_for_snapshot(
-            snapshot,
-            include_notes=self.config.include_notes,
-            enable_bomb_wall=self.config.enable_bomb_wall,
-        )
+        milestone_events = snapshot.milestone_events if self.config.rethink_on_milestone else ()
+        use_milestone_rethink = bool(milestone_events)
+        if use_milestone_rethink:
+            self.stats.milestone_rethinks += 1
+        req_notes = self.config.include_notes and use_milestone_rethink
+        if self.config.constrain_schema_actions:
+            schema = build_response_schema_for_snapshot(
+                snapshot,
+                include_notes=self.config.include_notes,
+                enable_bomb_wall=self.config.enable_bomb_wall,
+                require_notes=req_notes,
+            )
+        else:
+            schema = build_response_schema(
+                include_notes=self.config.include_notes,
+                enable_bomb_wall=self.config.enable_bomb_wall,
+                require_notes=req_notes,
+            )
         attach_img = self._should_attach_image(snapshot, trigger)
         user_prompt = build_user_prompt(
             snapshot,
@@ -1231,6 +1275,7 @@ class OllamaCortex:
             include_world_map=self.config.include_world_map,
             include_notes=self.config.include_notes,
             has_image=attach_img,
+            milestone_rethink=milestone_events if use_milestone_rethink else None,
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         if self.config.history_turns > 0:
@@ -1254,7 +1299,8 @@ class OllamaCortex:
             and trigger == WakeTrigger.STALLED
             and len(snapshot.stalled_in_room) <= max(1, int(self.config.max_think_stalls_per_room))
         )
-        base_think = True if use_stall_think else self.config.think
+        use_milestone_think = use_milestone_rethink and bool(self.config.rethink_use_think)
+        base_think = True if (use_stall_think or use_milestone_think) else self.config.think
 
         last_err = ""
         last_raw = ""
@@ -1315,8 +1361,11 @@ class OllamaCortex:
                     "prompt_tokens": prompt_toks,
                     "completion_tokens": comp_toks,
                     "has_image": bool(attach_img),
+                    "used_think": bool(call_think),
                     "fallback": False,
                 }
+                if use_milestone_rethink:
+                    llm_meta["milestone_rethink"] = list(milestone_events)
                 dec = CortexDecision(
                     intent=parsed.intent,
                     notes=parsed.notes,
@@ -1363,9 +1412,12 @@ class OllamaCortex:
             "prompt_tokens": prompt_toks,
             "completion_tokens": comp_toks,
             "has_image": bool(attach_img),
+            "used_think": bool(base_think),
             "fallback": True,
             "error": last_err[:200],
         }
+        if use_milestone_rethink:
+            llm_meta["milestone_rethink"] = list(milestone_events)
         self.last_call_meta = llm_meta
         return CortexDecision(
             intent=fb.intent,

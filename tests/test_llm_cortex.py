@@ -307,5 +307,76 @@ def test_dynamic_fair_schema_masking_and_room_incident_memory() -> None:
         doors={"E": (True, True, False, False), "W": (True, True, False, False)},
     ))
     prompt = build_user_prompt(hip.snapshot(), WakeTrigger.ROOM_ENTERED)
+    assert "DOORS_HERE (PASSABLE: W, E):" in prompt
     assert "warped_to_entrance=1x" in prompt
     assert "dmg=2" in prompt
+
+
+def test_milestone_rethink_trigger_prompt_schema_and_thinking() -> None:
+    """Milestone Rethink fires on progression/layer/warp transitions with generic reflection cue & required notes."""
+    cases = {c.name: c for c in build_offline_cases()}
+
+    # Case 03: just picked up Wood Sword -> milestone_events contains gained:+wood_sword
+    snap_sword = cases["03_cave_exit_after_sword"].snapshot
+    assert "gained:+wood_sword" in snap_sword.milestone_events
+
+    # Case 10: just Triforce-warped back to Overworld (7,3) -> triforce_warp + gained:+triforce
+    snap_tri = cases["10_post_triforce_return_east"].snapshot
+    assert "triforce_warp" in snap_tri.milestone_events
+    assert "gained:+triforce" in snap_tri.milestone_events
+
+    # Case 04: ordinary Overworld step (8,4)->(8,3) -> NO milestone events
+    snap_norm = cases["04_overworld_bridge_west"].snapshot
+    assert snap_norm.milestone_events == ()
+
+    # With rethink_on_milestone=True + rethink_use_think=True:
+    # - Milestone turn sets think=True, requires `notes`, injects generic MILESTONE_RETHINK cue
+    # - Normal turn keeps think=False, notes optional, no MILESTONE_RETHINK cue
+    mock = _MockTransport([
+        json.dumps({"reason": "leave island east", "action": "exit_edge", "dir": "E", "notes": "Triforce retrieved; return south to start (7,7)."}),
+        json.dumps({"reason": "cross bridge west", "action": "exit_edge", "dir": "W"}),
+    ])
+    cfg = OllamaConfig(
+        model="gemma4:26b",
+        think=False,
+        rethink_on_milestone=True,
+        rethink_use_think=True,
+        prompt_preset="guided",
+    )
+    cortex = OllamaCortex(cfg, client=mock)
+
+    dec_tri = cortex.plan(snap_tri, WakeTrigger.ROOM_ENTERED)
+    dec_norm = cortex.plan(snap_norm, WakeTrigger.ROOM_ENTERED)
+
+    assert dec_tri.intent.mode == IntentMode.EXIT_EDGE and dec_tri.intent.direction == "E"
+    assert dec_norm.intent.mode == IntentMode.EXIT_EDGE and dec_norm.intent.direction == "W"
+    assert cortex.stats.milestone_rethinks == 1
+    assert dec_tri.llm is not None and "triforce_warp" in dec_tri.llm["milestone_rethink"]
+    assert dec_tri.llm["used_think"] is True
+    assert dec_norm.llm is not None and "milestone_rethink" not in dec_norm.llm
+    assert dec_norm.llm["used_think"] is False
+
+    # Inspect call 0 (milestone) vs call 1 (normal) sent to transport
+    call_tri, call_norm = mock.calls[0], mock.calls[1]
+    assert call_tri["think"] is True
+    assert "MILESTONE_RETHINK" in call_tri["messages"][-1]["content"]
+    assert "0x77" not in call_tri["messages"][-1]["content"]  # strictly game-agnostic, no Zelda hex rails
+    assert all("notes" in v["required"] for v in call_tri["schema"]["oneOf"])
+
+    assert call_norm["think"] is False
+    assert "MILESTONE_RETHINK" not in call_norm["messages"][-1]["content"]
+    assert all("notes" not in v["required"] for v in call_norm["schema"]["oneOf"])
+
+    # With rethink_use_think=False: still injects MILESTONE_RETHINK & requires notes, but keeps think=False
+    mock_nothink = _MockTransport([
+        json.dumps({"reason": "leave island east", "action": "exit_edge", "dir": "E", "notes": "return to start"}),
+    ])
+    cortex_nt = OllamaCortex(
+        OllamaConfig(model="gemma4:26b", think=False, rethink_on_milestone=True, rethink_use_think=False),
+        client=mock_nothink,
+    )
+    dec_nt = cortex_nt.plan(snap_tri, WakeTrigger.ROOM_ENTERED)
+    assert mock_nothink.calls[0]["think"] is False
+    assert "MILESTONE_RETHINK" in mock_nothink.calls[0]["messages"][-1]["content"]
+    assert dec_nt.llm is not None and dec_nt.llm["used_think"] is False
+    assert cortex_nt.stats.milestone_rethinks == 1

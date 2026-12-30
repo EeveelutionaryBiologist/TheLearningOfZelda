@@ -771,3 +771,37 @@ All `gemma4:26b` arms recorded **0 HTTP errors and 0 fallbacks** across **2,673 
        - Stage-A offline: **`9 / 10 (90.0%)`** (`4` images attached, **`252.6 ms` p50**, `0` HTTP errors, `0` fallbacks).
        - Live Goal 1 `seed=00` smoke: **Got Sword + Entered L1 (`523` dec) + Map + Compass + Boomerang + Beat Aquamentus + Claimed Triforce (`2,878` dec)** in **`55.9 s` wall** (`102` calls, **`37` screenshots**, `381 ms` p50, **`revisit = 1.48`, `loops = 4`**, `0` HTTP errors, `0` fallbacks, deterministic replay `verify: ok = True`).
      - CLI usage & flag reference documented in [`docs/USAGE.md`](USAGE.md) and [`README.md`](../README.md).
+
+---
+
+## Entry 17 — 2026-12-30: Zero-Rails Cortex Hygiene, GBNF Post-Hoc Coercion Discovery & Game-Agnostic `Milestone Rethink`
+
+### 1. Zero-Rails Interface & Episodic Memory Hygiene (`hippocampus.py`, `llm_cortex.py`)
+
+- **Per-room factual incident memory (zero rails):** Added `warped_to_entrance_count`, `dmg_taken_total`, and `stalls_total` to `RoomMemory` (strictly fair HUD/transition observations). Non-adjacent same-dungeon transitions back to `dungeon_entrance_room` (e.g., Wallmaster grabs) now close `DecisionRecord.outcome` as `warped_to_entrance(c,r)` instead of `moved_to(c,r)`, appear in `macro_summary.hazard_rooms`, and annotate neighbor entries in `DOORS_HERE` (e.g. `visited(2x, uncleared, warped_to_entrance=1x, dmg=2)`).
+- **Explicit `DOORS_HERE (PASSABLE: ...)` header + optional `build_response_schema_for_snapshot`:** Added snapshot-derived grammar masking (`constrain_schema_actions`, default `False`) and surfaced passable directions directly on the `DOORS_HERE` header before the LLM generates `reason`.
+
+### 2. Game-Agnostic `Milestone Rethink` (`--rethink-on-milestone=true`, `--rethink-use-think=true`)
+
+Instead of hardcoding Zelda phase-state rails or forcibly wiping `notes`, `Hippocampus` records purely factual structural transition tags (`entered_dungeon`, `exited_dungeon`, `triforce_warp`, `warped_to_entrance`, and permanent progression item gains `+wood_sword`/`+compass`/`+wood_boomerang`/`+heart_container`/`+triforce`). On those rare (~2–6 per run) turns, `OllamaCortex`:
+1. Prepends a generic `MILESTONE_RETHINK` reflection cue asking the model to re-assess its situation against the quest goal and update/prune obsolete `notes`.
+2. Requires `"notes"` in that turn's JSON schema so the LLM itself writes a fresh progression plan.
+3. Enables `think=True` (`rethink_use_think=True`, with automatic `think=False` retry fallback).
+
+Verified **56 / 56** unit & live emulator tests passing (`tests/test_llm_cortex.py` + full suite).
+
+### 3. Live `gemma4:26b` Sanity Check (`seeds 0..4`, `guided` + `structured`) & Key Scientific Discovery
+
+- **Stage-A offline (`gemma4:26b`, `--rethink-on-milestone=true`):** **`10 / 10 (100.0%)`**, `0` retries, `0` schema errors, `0` fallbacks, `273.1 ms` p50 (milestone thinking calls `1.2–4.3 s`).
+- **Live Goal 1 (`seeds 0..4`, `max_decisions = 5000`, `stage1b_multi_intent_v1_zobs_v1.pt` on CPU):**
+
+| Arm (`gemma4:26b`, `guided` + `structured`, `seeds 0..4`) | Sword | Entered L1 | Map / Boom | Boss / Triforce | **Full Return** | Mean Calls | Revisit / Loops | Schema Err / FB | Rethinks |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Entry 16 Baseline (`Arm 1b`) | 100% | 80% (4/5) | 80% / 80% | **60% (3/5)** | 20% (1/5) | 119.8 | 3.39 / 31.6 | 81 / 0 | 0 |
+| Hygiene + Rethink **(`constrain_schema_actions=True`)** | 100% | **0% (0/5)** | 0% / 0% | 0% (0/5) | 0% (0/5) | 20.4 | 1.79 / 2.4 | **0** / 0 | 5 |
+| **Hygiene + Rethink (`PASSABLE` header, non-coercive)** | **100%** | **100% (5/5)** | **100% / 80%** | 40% (2/5) | **20% (1/5)** | **95.8** | **2.21 / 12.4** | **52** / 0 | 20 |
+
+#### Key Findings
+1. **GBNF Post-Hoc Direction Coercion Trap (`constrain_schema_actions=True`):** Pruning `exit_edge.dir` in GBNF *after* a free-text `reason` field silently broke Overworld navigation (`80% → 0%` L1!). At `(7,6)` (where `N` is blocked by a cliff), Gemma wrote `"Travel north toward the lake..."`, expecting to emit `"N"`; GBNF masked `"N"` and silently coerced `"dir"` to `"W"` on `5/5` seeds **without Gemma ever noticing `N` was blocked**. Keeping `dir` unconstrained in the grammar (default `constrain_schema_actions=False`) + surfacing `DOORS_HERE (PASSABLE: ...)` upfront restored `100% (5/5)` L1 entry while still cutting schema errors `81 → 52` (`-36%`), loops `31.6 → 12.4` (`-61%`), and revisit ratio `3.39 → 2.21` (`-35%`).
+2. **Milestone Rethink worked cleanly with zero rails:** On both Triforce-claiming runs (`seed=00` and `seed=01`), Gemma immediately rewrote clean Phase-3 return plans (`"Phase 3: Triforce obtained. Returning to start (7,7) via south path."`); `seed=01` marched straight home from `(7,3) → (7,7)` in `413` decisions (`3,119` total dec / `207.0 s`, only `3` loops — `990` decisions faster than Entry 16's clear!). On `seed=00`, Gemma still wandered East to `(11,7)/(12,7)` while trying to go South from row 7 (`col=11 > 7`), showing a residual 2D coordinate-arithmetic limitation of `gemma4:26b` rather than forgetting the Triforce objective.
+3. **Next:** Wire up a frontier **Gemini API `ChatTransport`** (`GEMINI_API_KEY`) behind the exact same `Cortex` interface to measure the raw-intelligence ceiling on identical unmodified prompts!

@@ -368,6 +368,7 @@ class HippocampusSnapshot:
     world_ascii_compact: str = ""
     room_grid: tuple[tuple[int, ...], ...] = ()
     macro_summary: dict[str, Any] = field(default_factory=dict)
+    milestone_events: tuple[str, ...] = ()
     screen_rgb: np.ndarray | None = None
 
     def to_json_dict(
@@ -416,6 +417,8 @@ class HippocampusSnapshot:
         }
         if include_macro and self.macro_summary:
             out["macro"] = self.macro_summary
+        if self.milestone_events:
+            out["milestone_events"] = list(self.milestone_events)
         if include_layer_rooms:
             out["layer_rooms"] = {
                 f"{k[1]},{k[2]}:{k[3]}": rm.to_summary()
@@ -999,7 +1002,31 @@ class Hippocampus:
         self._plan_clock_s: float = 0.0
         self._plan_hp_half: int = 6
         self._plan_inv: dict[str, int] = {}
+        self._pending_milestone_events: list[str] = []
         self.last_closed_record: DecisionRecord | None = None
+
+    _MAJOR_PROGRESSION_ITEMS: frozenset[str] = frozenset({
+        "+wood_sword",
+        "+white_sword",
+        "+magic_sword",
+        "+wood_boomerang",
+        "+magic_boomerang",
+        "+bow_arrows",
+        "+candle",
+        "+ladder",
+        "+compass",
+        "+heart_container",
+        "+triforce",
+    })
+
+    def _record_milestone_event(self, tag: str) -> None:
+        if tag and tag not in self._pending_milestone_events:
+            self._pending_milestone_events.append(tag)
+
+    def _collect_major_item_milestones(self) -> None:
+        for item in self._compute_items_gained():
+            if item in self._MAJOR_PROGRESSION_ITEMS:
+                self._record_milestone_event(f"gained:{item}")
 
     def _current_inv_state(self) -> dict[str, int]:
         return {
@@ -1446,11 +1473,16 @@ class Hippocampus:
                     triforce_warped = True
                     self.ledger.triforce_warps += 1
                     self.ledger.cleared_dungeons.add(prev_loc[0])
+                    self._record_milestone_event("triforce_warp")
                     self._emit_memory(
                         "triforce_cleared",
                         f"Triforce warp from {prev_loc} back to Overworld ({new_loc[1]:x},{new_loc[2]:x})",
                         dungeon=prev_loc[0],
                     )
+                else:
+                    self._record_milestone_event("exited_dungeon")
+            elif prev_loc[0] == "overworld" and new_loc[0].startswith("dungeon@"):
+                self._record_milestone_event("entered_dungeon")
 
             # Detect non-adjacent dungeon warp back to entrance (e.g., Wallmaster grab)
             warped_to_entrance = False
@@ -1465,12 +1497,15 @@ class Hippocampus:
                 if entrance_rm is not None and new_loc == entrance_rm and manhattan > 1:
                     warped_to_entrance = True
                     old_rm.warped_to_entrance_count += 1
+                    self._record_milestone_event("warped_to_entrance")
                     self._emit_memory(
                         "warped_to_entrance",
                         f"Warped from {prev_loc} back to dungeon entrance ({new_loc[1]:x},{new_loc[2]:x})",
                         from_loc=list(prev_loc),
                         count=old_rm.warped_to_entrance_count,
                     )
+
+            self._collect_major_item_milestones()
 
             self.current_loc = new_loc
             if new_loc[0].startswith("dungeon@") and new_loc[3] == "main":
@@ -1613,6 +1648,7 @@ class Hippocampus:
         self._prev_enemies_total = enemies_total
         self._prev_pickup_sig = cur_pickup_sig
         if trigger is not None:
+            self._collect_major_item_milestones()
             self._close_last_decision(trigger)
         return trigger
 
@@ -1813,6 +1849,7 @@ class Hippocampus:
         self._plan_clock_s = self.clock_s
         self._plan_hp_half = int(self.player.get("hp_half", 6))
         self._plan_inv = self._current_inv_state()
+        self._pending_milestone_events.clear()
         px = float(self.player.get("x", 128.0))
         py = float(self.player.get("y", 148.0))
         self._best_dist = math.hypot(intent.tx - px, intent.ty - py)
@@ -1889,5 +1926,6 @@ class Hippocampus:
             world_ascii_compact=render_world_ascii_compact(self.rooms, self.current_loc),
             room_grid=grid_tuple,
             macro_summary=build_macro_summary(self.rooms, self.current_loc, self.ledger),
+            milestone_events=tuple(self._pending_milestone_events),
             screen_rgb=screen_rgb,
         )

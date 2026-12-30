@@ -499,6 +499,8 @@ def run_goal1_benchmark(
     vision_mode: str = "off",
     vision_scale: int = 1,
     vision_crop_playfield: bool = False,
+    rethink_on_milestone: bool = False,
+    rethink_use_think: bool = True,
     history_turns: int = 0,
     cerebellum_device: str | None = None,
     deterministic: bool = False,
@@ -525,6 +527,8 @@ def run_goal1_benchmark(
                 "vision_mode": vision_mode,
                 "vision_scale": int(vision_scale),
                 "vision_crop_playfield": bool(vision_crop_playfield),
+                "rethink_on_milestone": bool(rethink_on_milestone),
+                "rethink_use_think": bool(rethink_use_think),
                 "history_turns": history_turns,
             },
         )
@@ -533,7 +537,12 @@ def run_goal1_benchmark(
         render_frames = ollama_cfg.vision_mode != "off"
         cortex: Cortex = OllamaCortex(ollama_cfg)
         vis_tag = f":vis={ollama_cfg.vision_mode}" if ollama_cfg.vision_mode != "off" else ""
-        cortex_name = f"OllamaCortex({ollama_cfg.model}:{prompt_preset}:{context_mode}{vis_tag})"
+        rt_tag = (
+            (":rethink+think" if ollama_cfg.rethink_use_think else ":rethink")
+            if ollama_cfg.rethink_on_milestone
+            else ""
+        )
+        cortex_name = f"OllamaCortex({ollama_cfg.model}:{prompt_preset}:{context_mode}{vis_tag}{rt_tag})"
     elif cortex_kind == "algo":
         hint = (7, 3) if prompt_preset == "guided" else None
         cortex = AlgorithmicCortex(overworld_dungeon_hint=hint, return_to_start=True)
@@ -632,8 +641,9 @@ def run_goal1_benchmark(
                 )
                 cs = res.cortex_stats or {}
                 img_str = f" img={cs.get('images_sent', 0)}" if cs.get("images_sent", 0) > 0 else ""
+                rt_str = f" rt={cs.get('milestone_rethinks', 0)}" if cs.get("milestone_rethinks", 0) > 0 else ""
                 llm_str = (
-                    f" | llm p50={cs.get('latency_ms_p50', 0):.0f}ms err={cs.get('schema_errors', 0)}/{cs.get('http_errors', 0)} fb={cs.get('fallbacks', 0)}{img_str}"
+                    f" | llm p50={cs.get('latency_ms_p50', 0):.0f}ms err={cs.get('schema_errors', 0)}/{cs.get('http_errors', 0)} fb={cs.get('fallbacks', 0)}{img_str}{rt_str}"
                     if cs
                     else ""
                 )
@@ -665,6 +675,7 @@ def run_goal1_benchmark(
         ptok_tot = sum((r.get("cortex_stats") or {}).get("prompt_tokens", 0) for r in episodes_rows)
         ctok_tot = sum((r.get("cortex_stats") or {}).get("completion_tokens", 0) for r in episodes_rows)
         img_tot = sum((r.get("cortex_stats") or {}).get("images_sent", 0) for r in episodes_rows)
+        rt_tot = sum((r.get("cortex_stats") or {}).get("milestone_rethinks", 0) for r in episodes_rows)
         p50s = [(r.get("cortex_stats") or {}).get("latency_ms_p50", 0.0) for r in episodes_rows if (r.get("cortex_stats") or {}).get("calls", 0) > 0]
         llm_agg = {
             "total_calls": calls_tot,
@@ -673,6 +684,7 @@ def run_goal1_benchmark(
             "http_errors": http_tot,
             "fallbacks": fb_tot,
             "images_sent": img_tot,
+            "milestone_rethinks": rt_tot,
             "prompt_tokens": ptok_tot,
             "completion_tokens": ctok_tot,
             "median_p50_ms": round(float(np.median(p50s)), 1) if p50s else 0.0,
@@ -758,6 +770,22 @@ def main(argv: list[str] | None = None) -> None:
     p_off.add_argument("--vision-mode", choices=("off", "on_enter", "always"), default=None)
     p_off.add_argument("--vision-scale", type=int, choices=(1, 2), default=1)
     p_off.add_argument("--vision-crop-playfield", action="store_true")
+    p_off.add_argument(
+        "--rethink-on-milestone",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_parse_bool_flag,
+        help="Trigger generic Milestone Rethink deliberation on major progression/layer/warp transitions",
+    )
+    p_off.add_argument(
+        "--rethink-use-think",
+        nargs="?",
+        const=True,
+        default=True,
+        type=_parse_bool_flag,
+        help="Enable model thinking (think=True) during Milestone Rethink calls (default: true)",
+    )
     p_off.add_argument("--out", default=None)
 
     p_g1 = sub.add_parser("goal1", help="Run live power-on Goal 1 benchmark (Start -> L1 -> Start)")
@@ -779,6 +807,22 @@ def main(argv: list[str] | None = None) -> None:
     p_g1.add_argument("--vision-mode", choices=("off", "on_enter", "always"), default=None)
     p_g1.add_argument("--vision-scale", type=int, choices=(1, 2), default=1)
     p_g1.add_argument("--vision-crop-playfield", action="store_true")
+    p_g1.add_argument(
+        "--rethink-on-milestone",
+        nargs="?",
+        const=True,
+        default=False,
+        type=_parse_bool_flag,
+        help="Trigger generic Milestone Rethink deliberation on major progression/layer/warp transitions",
+    )
+    p_g1.add_argument(
+        "--rethink-use-think",
+        nargs="?",
+        const=True,
+        default=True,
+        type=_parse_bool_flag,
+        help="Enable model thinking (think=True) during Milestone Rethink calls (default: true)",
+    )
     p_g1.add_argument("--history-turns", type=int, default=0)
     p_g1.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     p_g1.add_argument("--max-decisions", type=int, default=5000)
@@ -804,6 +848,8 @@ def main(argv: list[str] | None = None) -> None:
                     "vision_mode": vis_mode,
                     "vision_scale": args.vision_scale,
                     "vision_crop_playfield": args.vision_crop_playfield,
+                    "rethink_on_milestone": bool(args.rethink_on_milestone),
+                    "rethink_use_think": bool(args.rethink_use_think),
                 },
             )
             cortex = OllamaCortex(cfg)
@@ -827,6 +873,8 @@ def main(argv: list[str] | None = None) -> None:
             vision_mode=vis_mode,
             vision_scale=args.vision_scale,
             vision_crop_playfield=args.vision_crop_playfield,
+            rethink_on_milestone=bool(args.rethink_on_milestone),
+            rethink_use_think=bool(args.rethink_use_think),
             history_turns=args.history_turns,
             cerebellum_device=args.cerebellum_device,
             deterministic=args.deterministic,
