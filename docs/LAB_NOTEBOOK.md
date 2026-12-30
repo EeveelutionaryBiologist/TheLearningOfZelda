@@ -805,3 +805,36 @@ Verified **56 / 56** unit & live emulator tests passing (`tests/test_llm_cortex.
 1. **GBNF Post-Hoc Direction Coercion Trap (`constrain_schema_actions=True`):** Pruning `exit_edge.dir` in GBNF *after* a free-text `reason` field silently broke Overworld navigation (`80% → 0%` L1!). At `(7,6)` (where `N` is blocked by a cliff), Gemma wrote `"Travel north toward the lake..."`, expecting to emit `"N"`; GBNF masked `"N"` and silently coerced `"dir"` to `"W"` on `5/5` seeds **without Gemma ever noticing `N` was blocked**. Keeping `dir` unconstrained in the grammar (default `constrain_schema_actions=False`) + surfacing `DOORS_HERE (PASSABLE: ...)` upfront restored `100% (5/5)` L1 entry while still cutting schema errors `81 → 52` (`-36%`), loops `31.6 → 12.4` (`-61%`), and revisit ratio `3.39 → 2.21` (`-35%`).
 2. **Milestone Rethink worked cleanly with zero rails:** On both Triforce-claiming runs (`seed=00` and `seed=01`), Gemma immediately rewrote clean Phase-3 return plans (`"Phase 3: Triforce obtained. Returning to start (7,7) via south path."`); `seed=01` marched straight home from `(7,3) → (7,7)` in `413` decisions (`3,119` total dec / `207.0 s`, only `3` loops — `990` decisions faster than Entry 16's clear!). On `seed=00`, Gemma still wandered East to `(11,7)/(12,7)` while trying to go South from row 7 (`col=11 > 7`), showing a residual 2D coordinate-arithmetic limitation of `gemma4:26b` rather than forgetting the Triforce objective.
 3. **Next:** Wire up a frontier **Gemini API `ChatTransport`** (`GEMINI_API_KEY`) behind the exact same `Cortex` interface to measure the raw-intelligence ceiling on identical unmodified prompts!
+
+---
+
+## Entry 18 — 2026-12-30: Frontier API `Cortex v2` (`gemini-helium`) — **5 / 5 (100.0%)** Unbroken Power-On Goal 1 Clears (`0` Errors, `0` Deaths, `100%` Return-to-Start!)
+
+### 1. `GeminiClient` Integration (`eab71c5`, Zero External Dependencies)
+
+- Implemented stdlib `GeminiClient` (`ChatTransport`) in `src/loz_agent/llm_cortex.py` calling `generateContent` with `x-goog-api-key` loaded from `GEMINI_API_KEY` (env or git-ignored `.env`, never printed/logged), `responseJsonSchema`, inline PNG vision (`--cortex-vision=true`), `thinkingConfig` (`MINIMAL` routine / `HIGH` + `includeThoughts` on Milestone Rethink), and exponential-backoff retry on transient `429`/`5xx` responses (`57 / 57` tests passing).
+- **Stage-A Offline Sanity Check (`gemini-helium`, `guided`, `--rethink-on-milestone=true --cortex-vision=true`):**
+  - **`10 / 10 (100.0%)`** in `26 s` (`0` retries, `0` schema errors, `0` HTTP errors, `0` fallbacks, `4` PNGs, `2.20 s` p50).
+- **Raw NES Pixel Perception Check (`0_37e_0` Level 1 Island — misread by `gemma4:26b` in Entry 16):**
+  - `gemini-helium` accurately identified the sandy clearing, brown rock walls, blue water, four dead trees, central hollowed-out tree entrance, and that *only* the right edge is passable through the narrow opening (`4.6 s`, `1,149` prompt tokens).
+
+### 2. Live Power-On Goal 1 Showdown (`seeds 0..4`, `guided` + `structured` + `--rethink-on-milestone=true`, `stage1b_multi_intent_v1_zobs_v1.pt` on CPU)
+
+| Arm (`seeds 0..4`, identical Cerebellum & prompts) | Sword | Entered L1 | Map / Boom | Boss / Triforce | **Full Goal 1 (Return)** | Med Dec (L1 / Tri / Ret) | Mean Calls | Revisit / Loops | Mean Dmg (½♥) | Err / FB | p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `AlgorithmicCortex` (`hint=(7,3)`) | 100% | 100% | 80% / 80% | 80% / 40% | 40% (2/5) | 485 / 2180 / — | 59.4 | 1.51 / 6.0 | — | — | — |
+| `gemma4:26b` (Entry 17, Hygiene + Rethink) | 100% | 100% | 100% / 80% | 40% / 40% | 20% (1/5) | 441 / 2762 / 3119 | 95.8 | 2.21 / 12.4 | 7.8 | 52 / 0 | 413 ms |
+| **`gemini-helium` (Text-Only, Hygiene + Rethink)** | **100%** | **100% (5/5)** | **100% / 100%** | **100% / 100% (5/5)** | **100% (5/5)** | **409 / 2761 / 2992** | **90.2** | **1.68 / 4.6** | **5.4** | **0 / 0** | **1,624 ms** |
+| **`gemini-helium` (`--cortex-vision=true`, `on_enter`)** | **100%** | 80% (4/5) | 80% / 40% | 60% / 40% (2/5) | 40% (2/5) | 417 / 2803 / 3066 | 79.2 | 1.81 / 5.0 | 7.0 | **0 / 0** | 1,950 ms |
+
+### 3. Key Scientific Takeaways
+
+1. **Raw intelligence completely resolved phase reconstruction, coordinate arithmetic, and schema adherence (zero rails!):**
+   - Across **847 live API calls** (`451` text + `396` vision / `196` PNGs), `gemini-helium` had **`0` retries, `0` schema errors, `0` HTTP errors, and `0` fallbacks**!
+   - On the Text-Only arm, **`gemini-helium` cleared 5 / 5 (100.0%) unbroken Goal 1 runs with `0` deaths and `0` timeouts** (beating even `AlgorithmicCortex`'s `40%` and `6.0` loops on the same 5 CPU seeds with `4.6` loops and `1.68` revisit ratio!), marching home from the Triforce warp `(7,3) → (7,7)` in a median of just **`231` decisions (`15.4 s`)** (`100%` Triforce → Return conversion across **both** arms: `5/5` text + `2/2` vision = **`7/7`!**).
+   - On `seed=01` (Text-Only), `gemini-helium` was even grabbed by a Wallmaster (`warped_to_entrance` Milestone Rethink at `d=2313`), explicitly acknowledged the hazard-room setback in `notes`, rerouted cleanly, beat Aquamentus, and returned home taking only `3` half-hearts total; `seed=04` cleared the entire run taking only **`2` half-hearts (`1` full heart)**!
+2. **Text-Only vs. `--cortex-vision=true` on `guided` Goal 1:**
+   - Adding raw NES screenshots did **not** improve performance on `guided` Goal 1 (`40%` vs `100%` clears, `+326 ms` p50 latency): two Vision deaths (`seed=00` at `(4,4)` 3-Goriyas, `seed=01` at Aquamentus) were routine Layer-1 combat losses, while `seed=02` turned West at `(7,6)` and chased the unrelated western river bridge (`bridge_EW` at `(5,6)` → 17 Overworld screens).
+   - **Implication:** With fair `Hippocampus` geometry landmarks + `WORLD_MAP`, text-only `gemini-helium` is already at ceiling on `guided` Goal 1 (`5/5 = 100%`). Vision is likely much more informative when testing **`vague` / unguided exploration** or screens with visual-only cues (Old Man cave text, shops, visually distinct biomes) rather than duplicating already-clean structured exits/landmarks.
+3. **Verified Showcase Replay (`recordings/`):**
+   - `recordings/goal1_cortex_v2_gemini_helium_verified.json` (`Text-Only seed=04`, `2,934` dec / `194.5 s`, `82` API calls, **only `2` half-hearts damage total**, `4` loops, `0` errors, `verify: ok = True`, playable with NES APU audio + full Cortex/Hippocampus stream via `loz-harness view recordings/`).
