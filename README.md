@@ -10,26 +10,30 @@ Vision-parity 15 Hz RL harness for *The Legend of Zelda* (NES) built over `trifo
 ## Architecture Highlights
 
 - **Action space (`MultiDiscrete([5, 6])` @ 15 Hz, `frame_skip = 4`):** `move_face` (`IDLE, N, S, W, E`) × `use_weapon` (`NONE, SWORD_A, BOMB_B, BOOMERANG_B, ARROW_B, CANDLE_B`) with fair `allow_move` (`game.mask[11:15]` + cave-mouth hysteresis latch) and fair HUD/pose `allow_weapon` (keeping `SWORD_A` unmasked during invisible Bubble curses).
-- **Turn-assisted micro-stepping (`stepper.py`):** Automatic `START` sub-screen B-item switching (0 gameplay frames charged), `$394` off-grid turn alignment before `A`/`B`, automatic skip of uncontrollable scroll/transition modes, and optional `[4, 240, 256, 3]` RGB capture (`render=True`).
-- **Vision-parity `zobs_v1` (`obs.py`, `grid.py`, `intent.py`):** Strictly visual features (zero analytical trajectory forecasts, zero hidden enemy HP/RNG/Bubble timers, 4-frame finite-diff velocities, explicit enemy flank `(flank_cos, flank_sin)`, intact uncracked bomb walls identical to solid walls, submerged/burrowed/off-screen enemies omitted, fair `22×32` Dijkstra `goal_grid`).
-- **Privileged side-channel (`PrivilegedTracker`):** Separate training/eval telemetry (`effective_enemy_hp` with Zol=3.0 split accounting, damage dealt/taken, `bubble_touched`, kills by enemy type, wasted bombs, shield blocks).
+- **Turn-assisted micro-stepping & Cortex-owned inventory (`stepper.py`):** `step_15hz` never presses `START` (`0` menu frames during Cerebellum control); Cortex swaps B-items cleanly via `ZeldaSession.equip_item(..., via_menu=True)` and `Intent` authorization flags. Includes `$394` off-grid turn alignment before `A`/`B`, automatic skip of uncontrollable scroll/transition modes, and optional RGB capture (`render=True`).
+- **Vision-parity `zobs_v1` (`obs.py`, `grid.py`, `intent.py`):** Strictly visual features (zero analytical trajectory forecasts, zero hidden enemy HP/RNG/Bubble timers, 4-frame finite-diff velocities, explicit enemy flank `(flank_cos, flank_sin)`, intact uncracked bomb walls identical to solid walls, submerged/burrowed/off-screen enemies omitted, fair `22×32` Dijkstra `goal_grid` supporting `COMBAT`, `GOTO_POINT`, `EXIT_EDGE`, `BOMB_POINT`, and opposite-face `PUSH_BLOCK`).
+- **Two-Layer `Hippocampus` + `Cortex` (`loz_agent/`):** Strictly fair multi-layer world graph, closed decision-outcome tracing (`outcome`, `dmg_delta`, `items_gained`), pure-geometry topological landmarks (`water_lake`, `bridge_W/E`, `island`, `cave_mouth`), `AlgorithmicCortex` v1, and local LLM `OllamaCortex` v2 (`gemma4:26b` / `qwen3.8:27b`) with optional conditional screenshot input (`--cortex-vision=true`).
+- **Privileged side-channel (`PrivilegedTracker`):** Separate training/eval telemetry (`effective_enemy_hp` with Zol=3.0 split and Dodongo `$437`/`$3D` accounting, damage dealt/taken, `bubble_touched`, `sword_whiffs`, kills by enemy type, wasted bombs, shield blocks).
 
 ## Quick Commands
 
+See [docs/USAGE.md](docs/USAGE.md) for the full CLI & flag reference, [docs/LAB_NOTEBOOK.md](docs/LAB_NOTEBOOK.md) for experiment history, and [checkpoints/README.md](checkpoints/README.md) for archived milestone weights.
+
 ```bash
-# Run fairness, Vision-parity, and live emulator tests
-uv run pytest -v
+# Run fairness, Vision-parity, Cortex, and live emulator tests (54 tests)
+uv run --offline pytest -v
 
 # Multi-worker throughput benchmark (14 workers, 112 envs)
-uv run loz-harness bench --envs 112 --workers 14 --steps 300 --policy uniform
+uv run --offline loz-harness bench --envs 112 --workers 14 --steps 300 --policy uniform
 
-# Goal 0 baseline evaluations (null, uniform, sticky:8) + record transcripts
-uv run loz-harness eval --suite sanity --state 1_53s_0 --policy uniform --episodes 200 --record 5 --out recordings
-uv run loz-harness eval --suite goal0 --policy sticky:8 --episodes 200
+# Cortex v2 Stage-A offline sanity check & live Goal 1 benchmark (text-only or --cortex-vision=true)
+uv run --offline loz-cortex-bench offline --model gemma4-26b-a4b --prompt-preset guided
+uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset guided --context-mode structured --seeds 0 1 2 3 4 --out runs/eval/cortex_v2/gemma4_guided
+uv run --offline loz-cortex-bench goal1 --model gemma4-26b-a4b --prompt-preset guided --cortex-vision=true --seeds 0 1 2 3 4 --out runs/eval/cortex_v2/gemma4_vision
 
 # Deterministically verify recorded transcripts
-uv run loz-harness replay recordings/*.json
+uv run --offline loz-harness replay recordings/goal1_cortex_v2_gemma4_verified.json
 
-# Watch replays in the browser (includes Cortex thought/decision & Hippocampus memory trace stream)
-uv run loz-harness view recordings --port 8765 --open
+# Watch replays in the browser (60 FPS + live NES APU audio + Cortex/Hippocampus trace stream)
+uv run --offline loz-harness view recordings --port 8765 --open
 ```

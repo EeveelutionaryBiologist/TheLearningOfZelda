@@ -66,6 +66,9 @@ class CortexDecision:
     notes: str = ""
     label: str = ""
     reason: str = ""
+    thinking: str = ""
+    raw: str = ""
+    llm: dict[str, Any] | None = None
 
 
 class Cortex(Protocol):
@@ -924,6 +927,7 @@ class TwoLayerPolicy:
         self.cortex_calls: int = 0
         self.trigger_counts: dict[str, int] = {}
         self.last_decision: CortexDecision | None = None
+        self.decision_log: list[dict[str, Any]] = []
 
     def reset(self, seed: int = 0) -> None:
         self.hippocampus.reset()
@@ -934,6 +938,7 @@ class TwoLayerPolicy:
         self.cortex_calls = 0
         self.trigger_counts.clear()
         self.last_decision = None
+        self.decision_log.clear()
         torch.manual_seed(int(seed))
 
     @torch.no_grad()
@@ -966,16 +971,59 @@ class TwoLayerPolicy:
             self._hidden = self.cerebellum.initial_hidden(1, device=self.device)
 
         if trigger is not None:
-            snap = self.hippocampus.snapshot()
+            # Backfill closed outcome onto previous decision_log entry before logging the new one
+            closed = self.hippocampus.last_closed_record
+            if closed is not None and self.decision_log:
+                prev_entry = self.decision_log[-1]
+                if prev_entry.get("outcome") in (None, "active"):
+                    prev_entry["outcome"] = closed.outcome
+                    prev_entry["elapsed_s"] = round(closed.elapsed_s, 2)
+                    prev_entry["dmg_delta"] = int(closed.dmg_delta)
+                    prev_entry["hp_after"] = closed.hp_after
+                    if closed.loc_after is not None:
+                        prev_entry["loc_after"] = list(closed.loc_after)
+                    if closed.items_gained:
+                        prev_entry["items_gained"] = list(closed.items_gained)
+
+            screen_rgb: np.ndarray | None = None
+            if session is not None and bool(getattr(self.cortex, "wants_vision", False)):
+                try:
+                    screen_rgb = np.asarray(session.game.screen(), dtype=np.uint8)
+                except Exception:
+                    screen_rgb = None
+
+            snap = self.hippocampus.snapshot(screen_rgb=screen_rgb)
             dec = self.cortex.plan(snap, trigger)
             prev_mode = self.intent.mode
-            self.hippocampus.record_plan(dec.intent, trigger, notes=dec.notes)
+            self.hippocampus.record_plan(dec.intent, trigger, notes=dec.notes, label=dec.label)
             self.intent = dec.intent
             if self.reset_hidden_on_intent_change and dec.intent.mode != prev_mode:
                 self._hidden = self.cerebellum.initial_hidden(1, device=self.device)
             self.last_decision = dec
             self.cortex_calls += 1
             self.trigger_counts[trigger.value] = self.trigger_counts.get(trigger.value, 0) + 1
+
+            log_row: dict[str, Any] = {
+                "call_idx": int(self.cortex_calls),
+                "decision_idx": int(decision_idx),
+                "clock_s": round(snap.clock_s, 2),
+                "loc": list(snap.current_loc),
+                "landmarks": list(snap.current_room_mem.landmarks),
+                "trigger": trigger.value,
+                "enemies_total": int(snap.current_enemies_total),
+                "hp_half": int(snap.player.get("hp_half", 0)),
+                "max_hp_half": int(snap.player.get("max_hp_half", 0)),
+                "keys": int(snap.player.get("keys", 0)),
+                "bombs": int(snap.player.get("bombs", 0)),
+                "intent": dec.intent.to_dict(),
+                "label": dec.label,
+                "reason": dec.reason,
+                "notes": dec.notes,
+                "outcome": "active",
+            }
+            if dec.llm:
+                log_row["llm"] = dict(dec.llm)
+            self.decision_log.append(log_row)
 
             self.telemetry.record_cortex(
                 frame=frame,
@@ -986,7 +1034,10 @@ class TwoLayerPolicy:
                 room=[int(snap.current_loc[1]), int(snap.current_loc[2])],
                 label=dec.label or None,
                 reason=dec.reason or None,
+                thinking=dec.thinking or None,
                 notes=dec.notes or None,
+                raw=dec.raw or None,
+                llm=dec.llm,
             )
             for ev in self.hippocampus.drain_memory_events():
                 self.telemetry.record_hippocampus(
@@ -1039,6 +1090,11 @@ class EpisodeRunResult:
     final_max_hp_half: int
     final_loc: LocationKey
     transcript: dict[str, Any] | None = None
+    milestone_decisions: dict[str, int | None] = field(default_factory=dict)
+    total_room_entries: int = 0
+    total_damage_taken: int = 0
+    decision_log: list[dict[str, Any]] = field(default_factory=list)
+    cortex_stats: dict[str, Any] | None = None
 
 
 def run_two_layer_episode(
@@ -1080,8 +1136,20 @@ def run_two_layer_episode(
         "got_triforce": bool(int(pr[9]) > 0),
         "returned_to_start": False,
     }
+    milestone_decisions: dict[str, int | None] = {
+        "got_sword": 0 if milestones["got_sword"] else None,
+        "entered_dungeon": 0 if milestones["entered_dungeon"] else None,
+        "got_map": None,
+        "got_compass": None,
+        "got_boomerang": None,
+        "reached_boss": None,
+        "got_triforce": 0 if milestones["got_triforce"] else None,
+        "returned_to_start": None,
+    }
     start_ow_loc = (int(pr[10]), int(pr[11]), int(pr[12]))
     reason = "time_limit"
+    total_damage_taken = 0
+    prev_hp_half = int(pr[3])
 
     for step_idx in range(scenario.max_decisions):
         move_face, use_weapon, active_intent = policy.act(
@@ -1096,26 +1164,39 @@ def run_two_layer_episode(
         obs = out.obs
         pr = out.privileged.probe
 
+        hp_now = int(pr[3])
+        if hp_now < prev_hp_half:
+            total_damage_taken += prev_hp_half - hp_now
+        prev_hp_half = hp_now
+
         # Update Goal 1 milestones (privileged observer metrics only — never fed to policy!)
-        if int(pr[5]) > 0:
+        if not milestones["got_sword"] and int(pr[5]) > 0:
             milestones["got_sword"] = True
-        if int(pr[10]) > 0:
+            milestone_decisions["got_sword"] = step_idx + 1
+        if not milestones["entered_dungeon"] and int(pr[10]) > 0:
             milestones["entered_dungeon"] = True
-        if int(obs["hud_map"][5]) != 0:
+            milestone_decisions["entered_dungeon"] = step_idx + 1
+        if not milestones["got_map"] and int(obs["hud_map"][5]) != 0:
             milestones["got_map"] = True
-        if int(obs["hud_map"][6]) != 0:
+            milestone_decisions["got_map"] = step_idx + 1
+        if not milestones["got_compass"] and int(obs["hud_map"][6]) != 0:
             milestones["got_compass"] = True
-        if int(np.argmax(obs["link_hud"][30:33])) > 0:
+            milestone_decisions["got_compass"] = step_idx + 1
+        if not milestones["got_boomerang"] and int(np.argmax(obs["link_hud"][30:33])) > 0:
             milestones["got_boomerang"] = True
-        if int(pr[10]) == 1 and int(pr[11]) == 0x35:
+            milestone_decisions["got_boomerang"] = step_idx + 1
+        if not milestones["reached_boss"] and int(pr[10]) == 1 and int(pr[11]) == 0x35:
             milestones["reached_boss"] = True
-        if int(pr[9]) > 0:
+            milestone_decisions["reached_boss"] = step_idx + 1
+        if not milestones["got_triforce"] and int(pr[9]) > 0:
             milestones["got_triforce"] = True
+            milestone_decisions["got_triforce"] = step_idx + 1
         if (
             milestones["got_triforce"]
             and (int(pr[10]), int(pr[11]), int(pr[12])) == start_ow_loc
         ):
             milestones["returned_to_start"] = True
+            milestone_decisions["returned_to_start"] = step_idx + 1
             if stop_on_goal1_return:
                 reason = "goal_reached"
                 break
@@ -1132,9 +1213,20 @@ def run_two_layer_episode(
             reason = REASONS[reason_idx]
             break
 
+    # Close the final decision_log outcome cleanly
+    if policy.decision_log and policy.decision_log[-1].get("outcome") == "active":
+        policy.decision_log[-1]["outcome"] = f"episode_end:{reason}"
+        policy.decision_log[-1]["loc_after"] = list(policy.hippocampus.current_loc)
+        policy.decision_log[-1]["hp_after"] = int(pr[3])
+
     hip = policy.hippocampus
     rooms_ow = sum(1 for k, rm in hip.rooms.items() if k[0] == "overworld" and k[3] == "main" and rm.visit_count > 0)
     rooms_dg = sum(1 for k, rm in hip.rooms.items() if k[0].startswith("dungeon@") and k[3] == "main" and rm.visit_count > 0)
+    total_entries = sum(int(rm.visit_count) for rm in hip.rooms.values() if rm.visit_count > 0)
+
+    cortex_stats = None
+    if hasattr(policy.cortex, "stats") and hasattr(policy.cortex.stats, "summary"):
+        cortex_stats = policy.cortex.stats.summary()
 
     transcript: dict[str, Any] | None = None
     if record:
@@ -1145,10 +1237,15 @@ def run_two_layer_episode(
             "play_frames": int(session.episode_play_frames),
             "total_frames": int(session.episode_total_frames),
             "milestones": dict(milestones),
+            "milestone_decisions": dict(milestone_decisions),
             "cortex_calls": int(policy.cortex_calls),
             "rooms_visited_ow": int(rooms_ow),
             "rooms_visited_dungeon": int(rooms_dg),
+            "total_room_entries": int(total_entries),
+            "total_damage_taken": int(total_damage_taken),
         }
+        if cortex_stats is not None:
+            result_meta["cortex_stats"] = cortex_stats
         transcript = build_transcript(
             scenario=scenario,
             seed=seed,
@@ -1175,4 +1272,9 @@ def run_two_layer_episode(
         final_max_hp_half=int(pr[4]),
         final_loc=hip.current_loc,
         transcript=transcript,
+        milestone_decisions=milestone_decisions,
+        total_room_entries=total_entries,
+        total_damage_taken=total_damage_taken,
+        decision_log=[dict(r) for r in policy.decision_log],
+        cortex_stats=cortex_stats,
     )

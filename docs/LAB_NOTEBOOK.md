@@ -694,3 +694,80 @@ Baseline `stage1a_multi_intent_v1_zobs_v1.pt` scored `78.0%` on `l2_l3_combat` (
 
 - **Reached Aquamentus:** **`10 / 10 (100.0%)`** | **Full Goal 1 Clear + Return to `0:0x77`:** **`9 / 10 (90.0%)`** (`0` timeouts, `1` boss death on `seed=7`; median clear **`2,346` dec / `155.4 s`**, mean **`78.8`** Cortex calls).
 - **Verified Autonomous Replay:** `recordings/goal1_autonomous_verified.json` (`seed=4`, `2,277` dec / `150.8 s`, `77` Cortex calls, `verify: ok = True`, `sig = 24a117848cacf678`) — explicitly verified `1:0x42` (`d=1530→1558`): **`commanded = PUSH_BLOCK N` → `ACTUAL_PUSH = N`**!
+
+---
+
+## Entry 16 — 2026-12-29: Local LLM `Cortex v2` (`OllamaCortex`, `gemma4:26b`), Decision-Outcome Tracing, Pure-Geometry Landmarks & First Autonomous LLM Goal 1 Clear!
+
+### 1. Infrastructure Delivered (Strictly Vision-Fair, Zero Biome Cheating)
+
+- **Closed Decision-Outcome Tracing (`src/loz_agent/hippocampus.py`, `cortex.py`):**
+  - Every `DecisionRecord` in `recent_history` is now closed in `Hippocampus.observe()` before the next Cortex wake with `outcome` (`entered_cave`, `moved_to`, `collected:+wood_sword`, `room_cleared`, `triforce_warp->(7,3)`, `stalled`, etc.), `loc_after`, `elapsed_s`, `dmg_delta`, `hp_after`, and fair HUD `items_gained` deltas. Backfilled onto `cortex_decisions.jsonl` on every live run.
+  - Deduplicated `stalled_in_room` (`summarize_stalls` → `"EXIT:W (x3)"`) and added fair `[STALLED xN]` annotations on `DOORS_HERE`.
+- **Pure-Geometry Topological Landmarks (`extract_geometry_landmarks` in `hippocampus.py`):**
+  - Derived strictly from `zobs_v1["grid"]` (`22×32`) with zero biome/sprite peeking: `water`/`water_lake` + border sides, `bridge_W`/`bridge_E`/`bridge_N`/`bridge_S` (narrow 1–4 sub-tile walkable strips flanked on opposite sides by `TILE_WATER`), `island` (water on opposite borders + bridge/single exit), `cave_mouth`/`stairs`, and `split_border_<dir>`.
+  - Upgraded `render_world_ascii()` with door-state edge connectors (`-`/`|`/`L`/`S`) and landmark symbols (`D`/`C`/`=`/`~`), plus persistent Tier-1 `build_macro_summary()` (visited landmarks/portals, unvisited frontier, uncleared rooms, locked/shutter rooms) — keeping `render_world_ascii_compact()` for context ablations.
+- **Local LLM `Cortex v2` (`src/loz_agent/llm_cortex.py`, `configs/cortex_models.yaml`, `src/loz_agent/cortex_bench.py`):**
+  - Ported BotA's `OllamaCortex v2.1` (`oneOf` discriminated JSON schema: `combat` w/ fair `b_item`, `exit_edge` w/ `span_idx`, `pickup`, `enter_cave`, `push_block`, `bomb_wall`, `goto_tile`, plus strategy-only `notes`), zero-dep `OllamaClient`, strict state legality validation + 1 retry + honest minimal fallback (zero silent BFS).
+  - Pinned `ControlNet` (`checkpoints/stage1b_multi_intent_v1_zobs_v1.pt`) to `cpu` so 100% of RTX 4090 VRAM stays free for `gemma4:26b` (`think=False`, `num_ctx=8192`).
+  - Added CLI `loz-cortex-bench` (`offline` 10-case Stage-A suite + `goal1` live power-on runner writing `summary.json`, `episodes.jsonl`, `cortex_decisions.jsonl`, and verified replays). Verified **53 / 53** tests passing (`tests/test_llm_cortex.py` + full suite).
+
+### 2. Goal (a) Sanity Check — Stage-A 10-Case Offline Benchmark (`gemma4:26b`)
+
+- **`guided` + `structured`:** **`10 / 10 (100.0%)`** (`11` calls, `1` retry, **`0` HTTP errors, `0` fallbacks**, `261.8 ms` p50).
+- **`vague` + `structured`:** **`10 / 10 (100.0%)`** (`11` calls, `1` retry, **`0` HTTP errors, `0` fallbacks**, `277.1 ms` p50).
+- **`AlgorithmicCortex` reference:** `10 / 10 (100.0%)`.
+
+### 3. Live Power-On Goal 1 Benchmark (`Start 0:0x77 → Sword → Level 1 → Triforce → Return 0:0x77`, `seeds 0..4`, `max_decisions = 5000`, `stage1b_multi_intent_v1_zobs_v1.pt` on CPU)
+
+All `gemma4:26b` arms recorded **0 HTTP errors and 0 fallbacks** across **2,673 total live LLM calls** (`277–401 ms` median p50):
+
+| Arm (`n = 5` seeds: `0..4`) | Sword | Entered L1 | Map / Boomerang | Compass | Boss / Triforce | **Full Goal 1 (Return)** | Med Dec (L1 / Tri) | Mean Calls | OW / DG Rooms | Revisit / Loops | LLM p50 (Err / FB) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `AlgorithmicCortex` (`hint=(7,3)`) | 100% | 100% | 80% / 80% | 100% | 80% / 40% | **40% (2/5)** | 485 / 2180 | 59.4 | 8.0 / 11.6 | 1.51 / 6.0 | — |
+| `AlgorithmicCortex` (`hint=None`) | 100% | 0% | 0% / 0% | 0% | 0% / 0% | 0% | — / — | 35.2 | 6.0 / 0.0 | 2.17 / 5.0 | — |
+| **Arm 1 (v1):** `gemma4` `guided` + `structured` *(pre-`[BRIDGE]` tag)* | 100% | 20% | 0% / 0% | 0% | 0% / 0% | 0% | 545 / — | 21.4 | 8.4 / 1.0 | 1.28 / 1.8 | 369 ms (11 / 0) |
+| **Arm 2 (b-i):** `gemma4` `vague` + `structured` | 100% | 0% | 0% / 0% | 0% | 0% / 0% | 0% | — / — | 51.8 | 8.8 / 0.0 | 1.27 / 1.2 | 377 ms (**0** / 0) |
+| **Arm 3 (v1):** `gemma4` `guided` + `minimal` *(pre-`[BRIDGE]` tag)* | 100% | 0% | 0% / 0% | 0% | 0% / 0% | 0% | — / — | 19.2 | 6.6 / 0.0 | 1.74 / 2.4 | 277 ms (4 / 0) |
+| **Arm 1b (b-ii):** **`gemma4` `guided` + `structured` (v2)** | **100%** | **80% (4/5)** | **80% / 80%** | 20% | **60% / 60% (3/5)** | **20% (1/5)** | **425 / 2149** | 119.8 | 11.2 / 10.0 | 3.39 / 31.6 | 401 ms (81 / 0) |
+| **Arm 3b (c):** `gemma4` `guided` + `minimal` (v2) | 100% | 40% (2/5) | 40% / 40% | 0% | 20% / 20% (1/5) | 0% | 560 / 2435 | 38.2 | 6.8 / 4.4 | 1.94 / 5.6 | 279 ms (19 / 0) |
+| **Arm 4 (c):** `gemma4` `guided` + `no_outcomes` (v2) | 100% | **100% (5/5)** | **100% / 100%** | **100%** | **0% / 0%** *(5/5 timeout)* | 0% | **405** / — | 146.0 | 7.0 / 12.6 | **4.97 / 42.6** | 366 ms (58 / 0) |
+| **Arm 5 (c):** `gemma4` `guided` + `structured --no-notes` (v2) | 100% | 80% (4/5) | 80% / 80% | 40% | 40% / 40% (2/5) | 0% | 421 / 2108 | 92.4 | 11.2 / 9.8 | **2.47 / 19.4** | 373 ms (56 / 0) |
+
+### 4. Key Scientific Findings Across (a), (b), and (c)
+
+1. **(a) Viability confirmed decisively:** `gemma4:26b` drove a **complete autonomous power-on Goal 1 playthrough** (`Arm 1b seed=00`: `Start → Sword → Overworld Bridge → Level 1 → Aquamentus → Triforce → Return to 0:0x77` in `4,109` dec / `272.7 s`, `115` LLM calls, `0` fallbacks), **exceeded `AlgorithmicCortex`'s Triforce clear rate on the exact same 5 CPU seeds (`60%` vs `40%`)**, and autonomously used mid-combat Clock/Heart/Fairy pickups and the Wood Boomerang (`b_item="boomerang"`).
+2. **(b) Navigation intuition vs. landmark grounding:**
+   - Under **`vague` instructions (Arm 2)**, `gemma4:26b` showed **no evidence of memorized Zelda-1 Overworld hex routing**: on 5/5 seeds it systematically marched East from `(7,7) → (8,7) → ... → (15,7)` fighting ~20 Overworld rooms/run (`0/5` L1).
+   - Under **`guided` pure-geometry landmark instructions (zero hex coords)**, 5/5 seeds headed immediately North toward the lake. However, **landmark placement in the prompt mattered critically**: in v1 (where `bridge_W` appeared only in `LANDMARKS_HERE`), 4/5 seeds overshot `(8,3)` North to `(8,2)`; once `[BRIDGE]` and `[ON ISLAND]` were surfaced directly on the `DOORS_HERE`/`CAVE_HERE` action lines (v2), **80–100% of seeds crossed straight into Level 1 in 405–425 decisions** (faster than `AlgorithmicCortex`'s 485!).
+3. **(c) Context-retention ablations exposed two sharp, actionable mechanisms:**
+   - **Decision-outcome tracing is load-bearing inside dungeons:** Stripping ONLY closed outcomes (`Arm 4: no_outcomes`) reached Level 1 on 5/5 seeds and collected 100% Map/Compass/Boomerang, yet collapsed **Boss/Triforce clears from `60% → 0%`** (5/5 timed out oscillating `(2,5) ↔ (3,5) ↔ (4,5)` with a key in hand because Gemma couldn't see `moved_to` cycles in `recent_history`!).
+   - **Structured macro memory beats minimal BotA-style context (`80% → 40%` L1, `60% → 20%` Triforce):** Without `macro_summary` + connected `WORLD_MAP`, `minimal` re-entered the same Overworld shop cave twice (`seed=4`) and lost track of explored vs. unvisited Overworld paths.
+   - **Why `3/5` Triforce wins yielded only `1/5` Return-to-Start (Phase-transition / stale-`notes` drift):** Both `notes=True` (Arm 1b) and `notes=False` (Arm 5) showed phase-retention failure after the Triforce warp: with `notes`, stale notes (*"exit the island east"*) kept pushing `seed=2, 3` East across `(8,7) → (13,7)` long after leaving the island; without `notes` (Arm 5), after a single mid-return heart/rupee pickup Gemma forgot `triforce_warps=1` (buried in `STATE_JSON.ledger`) and reverted to *"heading north toward dungeon"*. **Next lever:** surface an explicit top-level fair `OBJECTIVE_PHASE` header from `ObjectiveLedger` + auto-reset/prune `notes` on major phase transitions (`SWORD`, `DUNGEON`, `TRIFORCE_WARP`).
+
+### Verified Replay Artifact
+
+- **`recordings/goal1_cortex_v2_gemma4_verified.json`** (`Arm 1b seed=00`, `4,109` dec / `272.7 s`, `115` `gemma4:26b` calls, `verify: ok = True`, `sig = a0bf1c1230ca4649`, full LLM reasons/notes & Hippocampus memory stream + 44.1 kHz NES APU audio playable via `loz-harness view recordings/`).
+
+### 5. Logged Next Ideas & Vision-Cortex Micro-Benchmark (2026-12-29)
+
+1. **Context-Retention Follow-Up (Goal `c`):**
+   - Promote an explicit fair **`OBJECTIVE_PHASE`** status line at the top of the prompt derived strictly from `ObjectiveLedger` (e.g., `NEED_WEAPON` → `SEEK_DUNGEON` → `CLEAR_DUNGEON` → `RETURN_TO_START(7,7)`).
+   - Auto-prune or phase-reset `notes` whenever `ObjectiveLedger` crosses a major phase boundary (`sword_acquired`, `entered_dungeon`, `triforce_warps` incremented) so stale instructions (*"exit the island east"*) cannot persist across layers/phases.
+   - Explore compact visited-loop / key-reminder annotations inside `MACRO_MEMORY` to prevent stateless 3-room dungeon ping-pong (`(2,5) ↔ (3,5) ↔ (4,5)`).
+2. **Direct Screenshot Input to Multimodal `Cortex v2` (~1 frame per `ROOM_ENTERED`, zero change to `Cerebellum`):**
+   - Both `gemma4:26b` and `qwen3.8:27b` natively support vision in Ollama (`images: [base64_png]`). Feeding 1 raw NES screenshot per screen transition lets the VLM infer visual topography/biomes (forests, cliffs, bridges, dead-tree dungeon entrances, cave text) directly from pixels **without** hand-coded biome classifiers or an ASCII room intermediary — while leaving `Cerebellum` (`ControlNet`) completely untouched.
+   - **Live `gemma4:26b` RTX 4090 Latency & Perception Micro-Benchmark (`256×240` RGB PNG, `~3.5–4.4 KB`, `think=False`):**
+     - **Latency is NOT prohibitive:** After a one-time `12.4 s` vision-projector cold load on call 1, each `256×240` screenshot adds only **`~108` prompt tokens** (`143` vs `35` text-only) and executes in **`176.6 ms`** for a 23-token JSON decision (`284–331 ms` for 45–54 token descriptions vs `200.1 ms` text-only warm). At ~25–30 `ROOM_ENTERED` calls per Goal 1 run, total added latency is negligible (`< 2–3 s` per full playthrough).
+     - **Empirical perception quality (raw `256×240` pixels, zero hints):**
+       - `0_77` (Start): **Accurate** — *"sandy clearing surrounded by dense green forests, dark cave entrance in upper left; N/W/E passable, S blocked by trees."*
+       - `0_38s_0` (Lake+Bridge): **Mixed** — spotted the *"blue water body on the left, tan sandy area on the right, connected by a brown brick bridge"*, but misread the West bridge edge as *"blocked by water"* and chose `exit_edge N` in raw JSON.
+       - `0_37e_0` (Level 1 Island): **Misread** — saw the brown dead-tree walls as an *"indoor brick room"* and hallucinated N/S passable exits (missing the 16 px side water strips and central entrance).
+       - `1_44w_0` (Dungeon Goriya): **Mostly accurate** — recognized *"tiled blue floor dungeon room"* and open West door.
+     - **Design takeaway:** Raw screenshots are cheap enough to attach on `ROOM_ENTERED` (and worth testing with playfield crop + 2× nearest-neighbor upscale for ViT patch sharpness), **paired with** structured fair `DOORS_HERE` / `CAVE_HERE` / `WORLD_MAP` rather than replacing them — letting vision supply rich non-cheating visual/topographic semantics while `Hippocampus` guarantees exact exit legality and spatial memory.
+   - **Conditional Switch Implemented & Verified (`--cortex-vision=true` / `--vision-mode off|on_enter|always`, `--vision-scale 1|2`, `--vision-crop-playfield`):**
+     - Wired end-to-end across `hippocampus.py`, `cortex.py` (`TwoLayerPolicy`), `llm_cortex.py` (`encode_rgb_png_b64`, `wants_vision`, `supports_vision` guard in `configs/cortex_models.yaml`), and `cortex_bench.py` (`ZeldaSession(render=...)` enabled automatically only when vision is active; `ControlNet` untouched; **54 / 54 tests passing**).
+     - **Live verification (`gemma4:26b`, `guided` + `structured`, `--cortex-vision=true` → `vision_mode="on_enter"`):**
+       - Stage-A offline: **`9 / 10 (90.0%)`** (`4` images attached, **`252.6 ms` p50**, `0` HTTP errors, `0` fallbacks).
+       - Live Goal 1 `seed=00` smoke: **Got Sword + Entered L1 (`523` dec) + Map + Compass + Boomerang + Beat Aquamentus + Claimed Triforce (`2,878` dec)** in **`55.9 s` wall** (`102` calls, **`37` screenshots**, `381 ms` p50, **`revisit = 1.48`, `loops = 4`**, `0` HTTP errors, `0` fallbacks, deterministic replay `verify: ok = True`).
+     - CLI usage & flag reference documented in [`docs/USAGE.md`](USAGE.md) and [`README.md`](../README.md).

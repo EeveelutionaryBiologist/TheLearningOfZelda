@@ -14,6 +14,7 @@ dependencies = [
 [project.scripts]
 loz-harness = "loz_harness.cli:main"
 loz-train = "loz_agent.ppo:main"
+loz-cortex-bench = "loz_agent.cortex_bench:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]
