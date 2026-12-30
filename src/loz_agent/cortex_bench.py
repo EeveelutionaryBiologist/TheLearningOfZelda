@@ -516,22 +516,22 @@ def run_goal1_benchmark(
     ollama_cfg: OllamaConfig | None = None
     cer_dev = cerebellum_device or "cpu"
     render_frames = False
-    if cortex_kind == "ollama":
-        ollama_cfg, reg_dev = resolve_ollama_config(
-            model_spec,
-            overrides={
-                "prompt_preset": prompt_preset,
-                "context_mode": context_mode,
-                "room_map_mode": room_map_mode,
-                "include_notes": include_notes,
-                "vision_mode": vision_mode,
-                "vision_scale": int(vision_scale),
-                "vision_crop_playfield": bool(vision_crop_playfield),
-                "rethink_on_milestone": bool(rethink_on_milestone),
-                "rethink_use_think": bool(rethink_use_think),
-                "history_turns": history_turns,
-            },
-        )
+    if cortex_kind in ("ollama", "gemini", "llm"):
+        overrides: dict[str, Any] = {
+            "prompt_preset": prompt_preset,
+            "context_mode": context_mode,
+            "room_map_mode": room_map_mode,
+            "include_notes": include_notes,
+            "vision_mode": vision_mode,
+            "vision_scale": int(vision_scale),
+            "vision_crop_playfield": bool(vision_crop_playfield),
+            "rethink_on_milestone": bool(rethink_on_milestone),
+            "rethink_use_think": bool(rethink_use_think),
+            "history_turns": history_turns,
+        }
+        if cortex_kind == "gemini":
+            overrides["backend"] = "gemini"
+        ollama_cfg, reg_dev = resolve_ollama_config(model_spec, overrides=overrides)
         if cerebellum_device is None:
             cer_dev = reg_dev
         render_frames = ollama_cfg.vision_mode != "off"
@@ -542,13 +542,14 @@ def run_goal1_benchmark(
             if ollama_cfg.rethink_on_milestone
             else ""
         )
-        cortex_name = f"OllamaCortex({ollama_cfg.model}:{prompt_preset}:{context_mode}{vis_tag}{rt_tag})"
+        cls_tag = "GeminiCortex" if ollama_cfg.backend == "gemini" else "OllamaCortex"
+        cortex_name = f"{cls_tag}({ollama_cfg.model}:{prompt_preset}:{context_mode}{vis_tag}{rt_tag})"
     elif cortex_kind == "algo":
         hint = (7, 3) if prompt_preset == "guided" else None
         cortex = AlgorithmicCortex(overworld_dungeon_hint=hint, return_to_start=True)
         cortex_name = f"AlgorithmicCortex(hint={hint})"
     else:
-        raise ValueError(f"Unknown cortex_kind {cortex_kind!r}; use 'ollama' or 'algo'")
+        raise ValueError(f"Unknown cortex_kind {cortex_kind!r}; use 'ollama', 'gemini', 'llm', or 'algo'")
 
     torch_pol = load_checkpoint_policy(checkpoint, device=cer_dev, deterministic=deterministic)
     policy = TwoLayerPolicy(
@@ -666,7 +667,7 @@ def run_goal1_benchmark(
 
     # Aggregate LLM stats across seeds
     llm_agg: dict[str, Any] = {}
-    if cortex_kind == "ollama":
+    if cortex_kind in ("ollama", "gemini", "llm"):
         calls_tot = sum((r.get("cortex_stats") or {}).get("calls", 0) for r in episodes_rows)
         ret_tot = sum((r.get("cortex_stats") or {}).get("retries", 0) for r in episodes_rows)
         sch_tot = sum((r.get("cortex_stats") or {}).get("schema_errors", 0) for r in episodes_rows)
@@ -753,7 +754,7 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_off = sub.add_parser("offline", help="Run 10-case Stage-A deterministic snapshot sanity benchmark")
-    p_off.add_argument("--cortex", choices=("ollama", "algo"), default="ollama")
+    p_off.add_argument("--cortex", choices=("ollama", "gemini", "llm", "algo"), default="ollama")
     p_off.add_argument("--model", default="gemma4-26b-a4b")
     p_off.add_argument("--prompt-preset", choices=("vague", "guided"), default="guided")
     p_off.add_argument("--context-mode", choices=("structured", "minimal", "no_outcomes"), default="structured")
@@ -789,7 +790,7 @@ def main(argv: list[str] | None = None) -> None:
     p_off.add_argument("--out", default=None)
 
     p_g1 = sub.add_parser("goal1", help="Run live power-on Goal 1 benchmark (Start -> L1 -> Start)")
-    p_g1.add_argument("--cortex", choices=("ollama", "algo"), default="ollama")
+    p_g1.add_argument("--cortex", choices=("ollama", "gemini", "llm", "algo"), default="ollama")
     p_g1.add_argument("--checkpoint", default=str(DEFAULT_CHECKPOINT))
     p_g1.add_argument("--model", default="gemma4-26b-a4b")
     p_g1.add_argument("--prompt-preset", choices=("vague", "guided"), default="vague")
@@ -838,20 +839,20 @@ def main(argv: list[str] | None = None) -> None:
             hint = (7, 3) if args.prompt_preset == "guided" else None
             cortex: Cortex = AlgorithmicCortex(overworld_dungeon_hint=hint, return_to_start=True)
         else:
-            cfg, _ = resolve_ollama_config(
-                args.model,
-                overrides={
-                    "prompt_preset": args.prompt_preset,
-                    "context_mode": args.context_mode,
-                    "room_map_mode": args.room_map_mode,
-                    "include_notes": not args.no_notes,
-                    "vision_mode": vis_mode,
-                    "vision_scale": args.vision_scale,
-                    "vision_crop_playfield": args.vision_crop_playfield,
-                    "rethink_on_milestone": bool(args.rethink_on_milestone),
-                    "rethink_use_think": bool(args.rethink_use_think),
-                },
-            )
+            overrides = {
+                "prompt_preset": args.prompt_preset,
+                "context_mode": args.context_mode,
+                "room_map_mode": args.room_map_mode,
+                "include_notes": not args.no_notes,
+                "vision_mode": vis_mode,
+                "vision_scale": args.vision_scale,
+                "vision_crop_playfield": args.vision_crop_playfield,
+                "rethink_on_milestone": bool(args.rethink_on_milestone),
+                "rethink_use_think": bool(args.rethink_use_think),
+            }
+            if args.cortex == "gemini":
+                overrides["backend"] = "gemini"
+            cfg, _ = resolve_ollama_config(args.model, overrides=overrides)
             cortex = OllamaCortex(cfg)
         summary = run_offline_suite(cortex, verbose=True, include_images=(vis_mode != "off"))
         if args.out:

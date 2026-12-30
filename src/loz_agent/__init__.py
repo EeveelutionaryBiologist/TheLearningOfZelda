@@ -21,6 +21,8 @@ from .hippocampus import (
 )
 from .llm_cortex import (
     CortexValidationError,
+    GeminiClient,
+    LLMTransportError,
     OllamaClient,
     OllamaConfig,
     OllamaCortex,
@@ -30,6 +32,7 @@ from .llm_cortex import (
     build_system_prompt,
     build_user_prompt,
     encode_rgb_png_b64,
+    load_dotenv_secret,
     parse_cortex_response,
     resolve_ollama_config,
 )

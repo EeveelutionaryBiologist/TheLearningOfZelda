@@ -321,7 +321,79 @@ def build_system_prompt(preset: str = "vague", *, custom_prompt: str | None = No
 # ---------------------------------------------------------------------------
 
 class OllamaError(RuntimeError):
-    """Raised when the Ollama HTTP backend fails or returns an unreadable payload."""
+    """Raised when an LLM HTTP backend (Ollama or Gemini) fails or returns an unreadable payload."""
+
+
+class LLMTransportError(OllamaError):
+    """Alias for transport errors raised by local or cloud LLM backends."""
+
+
+GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
+DEFAULT_DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+BACKENDS = ("ollama", "gemini")
+
+
+def load_dotenv_secret(
+    names: Sequence[str] = ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    *,
+    env_paths: Sequence[Path] | None = None,
+) -> str | None:
+    """Resolve an API key from ``os.environ`` or a local ``.env`` file without ever logging it."""
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    paths = list(env_paths) if env_paths is not None else [DEFAULT_DOTENV_PATH, Path.cwd() / ".env"]
+    seen: set[Path] = set()
+    for path in paths:
+        try:
+            rp = path.resolve()
+        except OSError:
+            continue
+        if rp in seen or not rp.is_file():
+            continue
+        seen.add(rp)
+        try:
+            text = rp.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        parsed: dict[str, str] = {}
+        for raw_line in text.splitlines():
+            s = raw_line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            if s.startswith("export "):
+                s = s[len("export ") :].strip()
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            parsed[k] = v
+        for name in names:
+            if parsed.get(name):
+                return parsed[name]
+    return None
+
+
+def _prepare_gemini_json_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert ``build_response_schema`` into a Gemini ``responseJsonSchema`` dict."""
+    def _walk(node: Any) -> Any:
+        if isinstance(node, Mapping):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k == "oneOf":
+                    out["anyOf"] = [_walk(x) for x in v]
+                elif k == "const":
+                    out["enum"] = [v]
+                else:
+                    out[k] = _walk(v)
+            return out
+        if isinstance(node, list):
+            return [_walk(x) for x in node]
+        return node
+
+    return _walk(dict(schema))
 
 
 class CortexValidationError(ValueError):
@@ -366,14 +438,18 @@ def encode_rgb_png_b64(
 
 @dataclass(frozen=True)
 class OllamaConfig:
-    """Configuration for ``OllamaCortex`` (Cortex v2)."""
+    """Configuration for ``OllamaCortex`` (Cortex v2 — supports local Ollama and Gemini API)."""
 
+    backend: str = "ollama"             # "ollama" | "gemini"
     model: str = "gemma4:26b"
     base_url: str | None = None
+    api_key_env: str = "GEMINI_API_KEY"
     temperature: float = 0.0
     num_ctx: int = 8192
     num_predict: int = 256
     think: bool | None = False
+    thinking_level: str | None = None           # Gemini: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH"
+    rethink_thinking_level: str | None = None   # Gemini: thinking level on Milestone Rethink / stall think
     think_on_stall: bool = False
     max_think_stalls_per_room: int = 2
     rethink_on_milestone: bool = False
@@ -401,6 +477,8 @@ class OllamaConfig:
     preset: str | None = None
 
     def __post_init__(self) -> None:
+        if self.backend not in BACKENDS:
+            raise ValueError(f"Unknown backend {self.backend!r}; expected one of {BACKENDS}")
         if self.vision_mode not in VISION_MODES:
             raise ValueError(f"Unknown vision_mode {self.vision_mode!r}; expected one of {VISION_MODES}")
         if self.vision_mode != "off" and not self.supports_vision:
@@ -410,16 +488,21 @@ class OllamaConfig:
             )
 
     def resolved_base_url(self) -> str:
+        if self.backend == "gemini":
+            return (self.base_url or GEMINI_DEFAULT_BASE_URL).strip().rstrip("/")
         return normalize_ollama_base_url(self.base_url)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "backend": self.backend,
             "model": self.model,
             "base_url": self.resolved_base_url(),
             "temperature": self.temperature,
             "num_ctx": self.num_ctx,
             "num_predict": self.num_predict,
             "think": self.think,
+            "thinking_level": self.thinking_level,
+            "rethink_thinking_level": self.rethink_thinking_level,
             "think_on_stall": self.think_on_stall,
             "rethink_on_milestone": bool(self.rethink_on_milestone),
             "rethink_use_think": bool(self.rethink_use_think),
@@ -568,6 +651,208 @@ class OllamaClient:
         )
 
 
+class GeminiClient:
+    """Zero-dependency REST client for the Gemini ``generateContent`` API (implements ``ChatTransport``).
+
+    Reads the API key from ``os.environ`` or ``TheLearningOfZelda/.env`` via ``x-goog-api-key``
+    header and never embeds the secret in URLs, exceptions, or logged config dicts.
+    """
+
+    _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_key_env: str = "GEMINI_API_KEY",
+        base_url: str | None = None,
+        env_paths: Sequence[Path] | None = None,
+        max_http_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+    ) -> None:
+        self._api_key = api_key
+        self.api_key_env = str(api_key_env or "GEMINI_API_KEY")
+        self._env_paths = list(env_paths) if env_paths is not None else None
+        self.base_url = (base_url or GEMINI_DEFAULT_BASE_URL).strip().rstrip("/")
+        self.max_http_retries = max(0, int(max_http_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+
+    def _resolve_api_key(self) -> str:
+        if self._api_key:
+            return self._api_key
+        names = (self.api_key_env, "GEMINI_API_KEY", "GOOGLE_API_KEY")
+        key = load_dotenv_secret(names=tuple(dict.fromkeys(names)), env_paths=self._env_paths)
+        if not key:
+            raise LLMTransportError(
+                f"Gemini API key not found in env ({self.api_key_env}) or .env file"
+            )
+        self._api_key = key
+        return key
+
+    def _request_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 60.0,
+    ) -> dict[str, Any]:
+        api_key = self._resolve_api_key()
+        url = f"{self.base_url}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"x-goog-api-key": api_key}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+
+        attempts = 1 + self.max_http_retries
+        body = ""
+        for attempt in range(attempts):
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers=headers,
+                method="POST" if data is not None else "GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    body = resp.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                if exc.code in self._RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                    delay = self.retry_backoff_s * (2.0 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMTransportError(f"Gemini HTTP {exc.code} at {url}: {err_body}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt + 1 < attempts:
+                    delay = self.retry_backoff_s * (2.0 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMTransportError(f"Gemini connection failed at {url}: {exc}") from exc
+
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise LLMTransportError(f"Gemini returned non-JSON from {url}: {body[:200]!r}") from exc
+        if not isinstance(parsed, dict):
+            raise LLMTransportError(f"Unexpected JSON type {type(parsed).__name__} from {url}")
+        return parsed
+
+    def list_models(self, timeout_s: float = 15.0) -> list[str]:
+        data = self._request_json("/v1beta/models?pageSize=200", timeout_s=timeout_s)
+        models = data.get("models") or []
+        return [str(m["name"]) for m in models if isinstance(m, Mapping) and "name" in m]
+
+    def chat(
+        self,
+        *,
+        model: str,
+        messages: Sequence[Mapping[str, Any]],
+        format_schema: Mapping[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        think: bool | None = None,
+        keep_alive: str | None = None,
+        timeout_s: float = 60.0,
+    ) -> OllamaChatResult:
+        del keep_alive  # unused by Gemini REST API
+        model_id = str(model).strip()
+        if model_id.startswith("models/"):
+            model_id = model_id[len("models/") :]
+
+        system_parts: list[dict[str, Any]] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            role = str(msg.get("role", "user")).strip().lower()
+            text = str(msg.get("content", ""))
+            images = msg.get("images") or ()
+            if role == "system":
+                if text:
+                    system_parts.append({"text": text})
+                continue
+            parts: list[dict[str, Any]] = []
+            if text:
+                parts.append({"text": text})
+            for b64 in images:
+                if b64:
+                    parts.append({"inlineData": {"mimeType": "image/png", "data": str(b64)}})
+            g_role = "model" if role == "assistant" else "user"
+            contents.append({"role": g_role, "parts": parts or [{"text": ""}]})
+
+        gen_cfg: dict[str, Any] = {}
+        opts = dict(options or {})
+        if "temperature" in opts and opts["temperature"] is not None:
+            gen_cfg["temperature"] = float(opts["temperature"])
+        if "num_predict" in opts and opts["num_predict"] is not None:
+            gen_cfg["maxOutputTokens"] = int(opts["num_predict"])
+        if format_schema is not None:
+            gen_cfg["responseMimeType"] = "application/json"
+            gen_cfg["responseJsonSchema"] = _prepare_gemini_json_schema(format_schema)
+
+        raw_level = opts.get("thinking_level")
+        if raw_level:
+            lvl = str(raw_level).strip().upper()
+            t_cfg: dict[str, Any] = {"thinkingLevel": lvl}
+            if think is True or lvl not in ("MINIMAL", "OFF", "NONE"):
+                t_cfg["includeThoughts"] = True
+            gen_cfg["thinkingConfig"] = t_cfg
+        elif think is False:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+        elif think is True:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": "HIGH", "includeThoughts": True}
+
+        payload: dict[str, Any] = {"contents": contents}
+        if system_parts:
+            payload["systemInstruction"] = {"parts": system_parts}
+        if gen_cfg:
+            payload["generationConfig"] = gen_cfg
+
+        t0 = time.perf_counter()
+        raw = self._request_json(
+            f"/v1beta/models/{model_id}:generateContent",
+            payload,
+            timeout_s=timeout_s,
+        )
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        candidates = raw.get("candidates") or []
+        if not candidates or not isinstance(candidates[0], Mapping):
+            raise LLMTransportError(f"Gemini response missing `candidates`: {str(raw)[:300]}")
+        content_obj = candidates[0].get("content") or {}
+        parts_out = content_obj.get("parts") or []
+        text_chunks: list[str] = []
+        think_chunks: list[str] = []
+        for part in parts_out:
+            if not isinstance(part, Mapping):
+                continue
+            pt = str(part.get("text", ""))
+            if not pt:
+                continue
+            if part.get("thought") is True:
+                think_chunks.append(pt)
+            else:
+                text_chunks.append(pt)
+
+        usage = raw.get("usageMetadata") or {}
+        prompt_toks = int(usage.get("promptTokenCount") or 0)
+        cand_toks = int(usage.get("candidatesTokenCount") or 0)
+        thought_toks = int(usage.get("thoughtsTokenCount") or 0)
+
+        return OllamaChatResult(
+            content="".join(text_chunks).strip(),
+            thinking="\n".join(think_chunks).strip(),
+            prompt_tokens=prompt_toks,
+            completion_tokens=cand_toks + thought_toks,
+            latency_ms=latency_ms,
+            raw=raw,
+        )
+
+
 def load_cortex_registry(path: str | Path | None = None) -> dict[str, Any]:
     reg_path = Path(path) if path is not None else DEFAULT_REGISTRY_PATH
     if not reg_path.is_file():
@@ -593,14 +878,22 @@ def resolve_ollama_config(
     if model_spec in models:
         preset_name = model_spec
         entry = dict(models[model_spec] or {})
-        merged["model"] = str(entry.get("ollama_model") or model_spec)
+        merged["model"] = str(entry.get("model") or entry.get("ollama_model") or model_spec)
+        if "backend" in entry:
+            merged["backend"] = str(entry["backend"])
         for k in (
+            "api_key_env",
+            "base_url",
+            "cerebellum_device",
             "think",
+            "thinking_level",
+            "rethink_thinking_level",
             "think_on_stall",
             "rethink_on_milestone",
             "rethink_use_think",
             "num_ctx",
             "num_predict",
+            "think_num_predict",
             "timeout_s",
             "temperature",
             "supports_vision",
@@ -609,6 +902,9 @@ def resolve_ollama_config(
                 merged[k] = entry[k]
     else:
         merged["model"] = str(model_spec)
+        if str(model_spec).strip().lower().startswith(("gemini-", "models/gemini-")):
+            merged.setdefault("backend", "gemini")
+            merged["backend"] = "gemini"
 
     if overrides:
         for k, v in overrides.items():
@@ -1217,7 +1513,15 @@ class OllamaCortex:
         client: ChatTransport | None = None,
     ) -> None:
         self.config = config or OllamaConfig()
-        self.client: ChatTransport = client or OllamaClient(self.config.resolved_base_url())
+        if client is not None:
+            self.client: ChatTransport = client
+        elif self.config.backend == "gemini":
+            self.client = GeminiClient(
+                api_key_env=self.config.api_key_env,
+                base_url=self.config.base_url,
+            )
+        else:
+            self.client = OllamaClient(self.config.resolved_base_url())
         self.stats = OllamaCortexStats()
         self.trace: list[dict[str, Any]] = []
         self.last_call_meta: dict[str, Any] = {}
@@ -1325,6 +1629,10 @@ class OllamaCortex:
                 "num_ctx": self.config.num_ctx,
                 "num_predict": call_predict,
             }
+            if call_think is True and self.config.rethink_thinking_level:
+                options["thinking_level"] = self.config.rethink_thinking_level
+            elif self.config.thinking_level:
+                options["thinking_level"] = self.config.thinking_level
             try:
                 res = self.client.chat(
                     model=self.config.model,

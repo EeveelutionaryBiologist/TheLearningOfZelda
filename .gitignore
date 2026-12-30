@@ -7,3 +7,5 @@ runs/
 recordings/
 bench/results/
 *.nes
+.env
+.env.*

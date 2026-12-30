@@ -380,3 +380,106 @@ def test_milestone_rethink_trigger_prompt_schema_and_thinking() -> None:
     assert "MILESTONE_RETHINK" in mock_nothink.calls[0]["messages"][-1]["content"]
     assert dec_nt.llm is not None and dec_nt.llm["used_think"] is False
     assert cortex_nt.stats.milestone_rethinks == 1
+
+
+def test_gemini_client_dotenv_schema_images_and_thinking(tmp_path: Any) -> None:
+    """GeminiClient loads .env cleanly, formats text/images/JSON schema/thinkingConfig, and never leaks secrets."""
+    from loz_agent.llm_cortex import GeminiClient, load_dotenv_secret
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("# comment\nGEMINI_API_KEY=\"fake-unit-test-secret\"\n", encoding="utf-8")
+    assert load_dotenv_secret(env_paths=[dotenv]) == "fake-unit-test-secret"
+
+    # Registry resolution for gemini-helium
+    cfg, cer_dev = resolve_ollama_config("gemini-helium")
+    assert cfg.backend == "gemini"
+    assert cfg.model == "gemini-helium"
+    assert cfg.supports_vision is True
+    assert cfg.thinking_level == "MINIMAL"
+    assert cfg.rethink_thinking_level == "HIGH"
+    assert cer_dev == "cpu"
+    assert "fake-unit-test-secret" not in json.dumps(cfg.to_dict())
+
+    # Capture outgoing Gemini payload via monkeypatched _request_json
+    sent: list[dict[str, Any]] = []
+    client = GeminiClient(env_paths=[dotenv])
+
+    def _fake_request(path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float = 60.0) -> dict[str, Any]:
+        sent.append({"path": path, "payload": payload, "timeout_s": timeout_s})
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"text": "Evaluating bridge west route...", "thought": True},
+                            {"text": '{"reason":"cross bridge west","action":"exit_edge","dir":"W"}'},
+                        ],
+                    }
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 310,
+                "candidatesTokenCount": 24,
+                "thoughtsTokenCount": 40,
+            },
+        }
+
+    client._request_json = _fake_request  # type: ignore[method-assign]
+    res = client.chat(
+        model="gemini-helium",
+        messages=[
+            {"role": "system", "content": "You are Cortex."},
+            {"role": "user", "content": "Choose action.", "images": ["AAAA"]},
+        ],
+        format_schema=build_response_schema(include_notes=True),
+        options={"temperature": 0.0, "num_predict": 512, "thinking_level": "HIGH"},
+        think=True,
+    )
+    assert res.content == '{"reason":"cross bridge west","action":"exit_edge","dir":"W"}'
+    assert res.thinking == "Evaluating bridge west route..."
+    assert res.prompt_tokens == 310
+    assert res.completion_tokens == 64
+
+    req_path = sent[0]["path"]
+    req_body = sent[0]["payload"]
+    assert req_path == "/v1beta/models/gemini-helium:generateContent"
+    assert req_body["systemInstruction"]["parts"][0]["text"] == "You are Cortex."
+    user_parts = req_body["contents"][0]["parts"]
+    assert user_parts[0] == {"text": "Choose action."}
+    assert user_parts[1] == {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}
+    gcfg = req_body["generationConfig"]
+    assert gcfg["responseMimeType"] == "application/json"
+    assert "anyOf" in gcfg["responseJsonSchema"]
+    assert gcfg["thinkingConfig"] == {"thinkingLevel": "HIGH", "includeThoughts": True}
+
+    # Transient HTTP 503 backoff retry succeeds cleanly
+    import io
+    import urllib.error
+    import urllib.request
+
+    calls_n = {"n": 0}
+    orig_urlopen = urllib.request.urlopen
+
+    class _FakeResp:
+        def __enter__(self) -> "_FakeResp":
+            return self
+        def __exit__(self, *a: Any) -> None:
+            return None
+        def read(self) -> bytes:
+            return b'{"candidates":[{"content":{"parts":[{"text":"{\\"ok\\":true}"}]}}]}'
+
+    def _flaky_urlopen(req: Any, timeout: float = 0.0) -> Any:
+        calls_n["n"] += 1
+        if calls_n["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, io.BytesIO(b"busy"))
+        return _FakeResp()
+
+    urllib.request.urlopen = _flaky_urlopen  # type: ignore[assignment]
+    try:
+        rc = GeminiClient(api_key="k", max_http_retries=2, retry_backoff_s=0.0)
+        parsed = rc._request_json("/v1beta/models/gemini-helium:generateContent", {"contents": []})
+        assert calls_n["n"] == 2
+        assert "candidates" in parsed
+    finally:
+        urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
