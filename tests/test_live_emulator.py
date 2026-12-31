@@ -139,3 +139,41 @@ def test_live_power_on_boot() -> None:
         assert list(obs["hud_map"][:3]) == [1, 7, 7]
     finally:
         env.close()
+
+
+@pytest.mark.integration
+def test_live_cave_entry_skips_descent_and_text_scroll_for_clean_exit() -> None:
+    """Entering a cave skips uncontrollable stair descent and text-scroll freeze ($AC & 0x40)."""
+    _require_valid_rom()
+    from loz_harness.constants import ADDR_MODE, ADDR_OBJ_STATUS, MODE_CAVE, MOVE_N, MOVE_S, MOVE_W, WEAPON_NONE
+
+    sess = ZeldaSession(seed=0)
+    sess.reset(power_on=True, seed=0)
+    # Walk from 0:0x77 spawn (120, 141) to cave mouth (64, 77): West then North
+    entered_out = None
+    for step in range(80):
+        ram = sess.game.ram()
+        lx, ly = int(ram[0x70]), int(ram[0x84])
+        mv = MOVE_W if lx > 66 else MOVE_N
+        out = sess.step_15hz(mv, WEAPON_NONE)
+        if int(sess.game.ram()[ADDR_MODE]) == MODE_CAVE:
+            entered_out = out
+            break
+    assert entered_out is not None, "Failed to enter starting cave at 0:0x77"
+    ram = sess.game.ram()
+    # Immediately inside cave: Link is controllable ($AC & 0x40 == 0), 0 ghost enemies, wood_sword visible!
+    assert (int(ram[ADDR_OBJ_STATUS]) & 0x40) == 0
+    assert int(entered_out.obs["enemy_mask"].sum()) == 0
+    assert int(entered_out.obs["pickup_mask"].sum()) >= 1
+    assert entered_out.skip_frames >= 60
+
+    # Pressing S immediately exits the cave cleanly within a few steps and arms cave-mouth hysteresis
+    exited = False
+    for _ in range(10):
+        out = sess.step_15hz(MOVE_S, WEAPON_NONE)
+        if int(sess.game.ram()[ADDR_MODE]) != MODE_CAVE:
+            exited = True
+            # Hysteresis latch blocks immediately walking N back into the cave mouth
+            assert bool(out.obs["allow_move"][MOVE_N]) is False
+            break
+    assert exited, "Failed to exit cave cleanly with MOVE_S"

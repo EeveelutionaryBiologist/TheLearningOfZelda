@@ -28,11 +28,13 @@ from .constants import (
     ADDR_INV_WAND,
     ADDR_INV_WHISTLE,
     ADDR_INV_WOOD_BOOMERANG,
+    ADDR_IS_UPDATING_MODE,
     ADDR_LEVEL,
     ADDR_MODE,
     ADDR_OBJ_DIR,
     ADDR_OBJ_ID,
     ADDR_OBJ_INVINCIBILITY,
+    ADDR_OBJ_STATUS,
     ADDR_OBJ_X,
     ADDR_OBJ_Y,
     ADDR_PAUSE_STATE,
@@ -82,6 +84,8 @@ MAX_OPEN_FRAMES = 80
 MAX_SELECT_FRAMES = 12
 MAX_CLOSE_FRAMES = 80
 MAX_UNCONTROLLABLE_FRAMES = 2000
+CAVE_COOLDOWN_FRAMES = 60
+LINK_HALTED_FLAG = 0x40
 
 
 # ---------------------------------------------------------------------------
@@ -247,9 +251,39 @@ class ZeldaSession:
         frame_hook: Callable[[int, str, np.ndarray, np.ndarray | None], None] | None = None,
     ) -> int:
         skipped = 0
+        entered_cave_cooldown = False
         for _ in range(MAX_UNCONTROLLABLE_FRAMES):
             ram = self.game.ram()
             mode = int(ram[ADDR_MODE])
+            if mode in GAME_OVER_MODES:
+                break
+            # Overworld cave entry: skip the uncontrollable stair descent (~60 frames where stale
+            # Overworld enemies briefly remain in RAM) and the Old Man / Shopkeeper text-print
+            # halt ($AC & 0x40), mirroring triforce Executor::skip_uncontrollable.
+            if mode in (MODE_CAVE, MODE_SHORTCUT_CAVE):
+                if not self._was_in_cave and not entered_cave_cooldown:
+                    entered_cave_cooldown = True
+                    for _ in range(CAVE_COOLDOWN_FRAMES):
+                        if int(self.game.ram()[ADDR_MODE]) in GAME_OVER_MODES:
+                            break
+                        self.game.press(BTN_NONE, 1)
+                        skipped += 1
+                        if frame_hook is not None:
+                            frame_hook(BTN_NONE, "skip", self.game.ram(), self.game.screen() if self.render else None)
+                    continue
+                if (int(ram[ADDR_OBJ_STATUS]) & LINK_HALTED_FLAG) != 0:
+                    self.game.press(BTN_NONE, 1)
+                    skipped += 1
+                    if frame_hook is not None:
+                        frame_hook(BTN_NONE, "skip", self.game.ram(), self.game.screen() if self.render else None)
+                    continue
+                break
+            if mode == MODE_CELLAR and int(ram[ADDR_IS_UPDATING_MODE]) == 0:
+                self.game.press(BTN_NONE, 1)
+                skipped += 1
+                if frame_hook is not None:
+                    frame_hook(BTN_NONE, "skip", self.game.ram(), self.game.screen() if self.render else None)
+                continue
             if mode in STOP_SKIP_MODES:
                 break
             self.game.press(BTN_NONE, 1)
