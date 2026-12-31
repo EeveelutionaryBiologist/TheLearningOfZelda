@@ -483,3 +483,69 @@ def test_gemini_client_dotenv_schema_images_and_thinking(tmp_path: Any) -> None:
         assert "candidates" in parsed
     finally:
         urllib.request.urlopen = orig_urlopen  # type: ignore[assignment]
+
+
+def test_deepseek_openai_compat_client_and_qwen4_preset(tmp_path: Any) -> None:
+    """OpenAICompatClient handles DeepSeek Flash 4.1 thinking/JSON/vision-guard; qwen4-35b-a3b resolves cleanly."""
+    from loz_agent.llm_cortex import OpenAICompatClient
+
+    # 1. Preset resolution & text-only guard for deepseek-flash
+    dcfg, cer_dev = resolve_ollama_config("deepseek-flash")
+    assert dcfg.backend == "deepseek"
+    assert dcfg.model == "deepseek-flash"
+    assert dcfg.supports_vision is False
+    assert dcfg.api_key_env == "DEEPSEEK_API_KEY"
+    assert cer_dev == "cpu"
+    with pytest.raises(ValueError, match="supports_vision=false"):
+        resolve_ollama_config("deepseek-flash", overrides={"vision_mode": "on_enter"})
+
+    # 2. Preset resolution for qwen4-35b-a3b
+    qcfg, qdev = resolve_ollama_config("qwen4-35b-a3b")
+    assert qcfg.backend == "ollama"
+    assert qcfg.model == "qwen4:35b-a3b"
+    assert qcfg.supports_vision is True
+    assert qdev == "cpu"
+
+    # 3. OpenAICompatClient payload formatting (thinking disabled vs enabled + reasoning_content)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("DEEPSEEK_API_KEY=fake-ds-secret\n", encoding="utf-8")
+    sent: list[dict[str, Any]] = []
+    client = OpenAICompatClient(api_key_env="DEEPSEEK_API_KEY", env_paths=[dotenv])
+
+    def _fake_req(path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float = 90.0) -> dict[str, Any]:
+        sent.append({"path": path, "payload": payload})
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "reasoning_content": "Rethinking post-triforce return path...",
+                        "content": '{"reason":"return east","action":"exit_edge","dir":"E","notes":"head south to (7,7)"}',
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 220, "completion_tokens": 55},
+        }
+
+    client._request_json = _fake_req  # type: ignore[method-assign]
+    r_fast = client.chat(
+        model="deepseek-flash",
+        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "go"}],
+        format_schema=build_response_schema(include_notes=True),
+        options={"temperature": 0.0, "num_predict": 512},
+        think=False,
+    )
+    r_think = client.chat(
+        model="deepseek-flash",
+        messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "rethink"}],
+        format_schema=build_response_schema(include_notes=True),
+        options={"temperature": 0.0, "num_predict": 4096, "thinking_level": "high"},
+        think=True,
+    )
+    assert sent[0]["path"] == "/chat/completions"
+    assert sent[0]["payload"]["thinking"] == {"type": "disabled"}
+    assert sent[0]["payload"]["response_format"] == {"type": "json_object"}
+    assert sent[1]["payload"]["thinking"] == {"type": "enabled"}
+    assert sent[1]["payload"]["reasoning_effort"] == "high"
+    assert r_think.thinking == "Rethinking post-triforce return path..."
+    assert r_fast.prompt_tokens == 220 and r_fast.completion_tokens == 55

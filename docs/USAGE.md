@@ -85,6 +85,8 @@ Model tags, defaults (`num_ctx: 8192`, `think: false`, `cerebellum_device: "cpu"
 | `gemma4-26b-a4b` *(default)* | `gemma4:26b` | `true` | Fast MoE (~260–400 ms/call), default benchmark model |
 | `qwen-27b` | `qwen3.8:27b` | `true` | Dense 27B ceiling, `think_on_stall: true` |
 | `glm-4.7-flash` | `GLM-4.7-flash:latest` | `false` | Text-only fast contender (guarded against `--cortex-vision`) |
+| `qwen4-35b-a3b` | `qwen4:35b-a3b` (Ollama) | `true` | Heavier local MoE (`36 GB` Q4_K_M, `3B` active, native thinking & vision) |
+| `deepseek-flash` | `deepseek-flash` (DeepSeek API) | `false` | DeepSeek V4.1 Flash text-only API (`DEEPSEEK_API_KEY` from env or `.env`) |
 | `gemini-helium` | `gemini-helium` (Gemini API) | `true` | Fast cloud API (`MINIMAL` routine, `HIGH` on Milestone Rethink; reads `GEMINI_API_KEY` from env or `.env`) |
 | `gemini-4-neon` | `gemini-4-neon` (Gemini API) | `true` | Frontier reasoning ceiling (Gemini API, native vision) |
 

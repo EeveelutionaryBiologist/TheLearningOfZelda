@@ -329,8 +329,10 @@ class LLMTransportError(OllamaError):
 
 
 GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
+DEEPSEEK_DEFAULT_BASE_URL = "https://api.deepseek.com"
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
-BACKENDS = ("ollama", "gemini")
+BACKENDS = ("ollama", "gemini", "deepseek", "openai")
 
 
 def load_dotenv_secret(
@@ -490,6 +492,10 @@ class OllamaConfig:
     def resolved_base_url(self) -> str:
         if self.backend == "gemini":
             return (self.base_url or GEMINI_DEFAULT_BASE_URL).strip().rstrip("/")
+        if self.backend == "deepseek":
+            return (self.base_url or DEEPSEEK_DEFAULT_BASE_URL).strip().rstrip("/")
+        if self.backend == "openai":
+            return (self.base_url or OPENAI_DEFAULT_BASE_URL).strip().rstrip("/")
         return normalize_ollama_base_url(self.base_url)
 
     def to_dict(self) -> dict[str, Any]:
@@ -853,6 +859,170 @@ class GeminiClient:
         )
 
 
+class OpenAICompatClient:
+    """Zero-dependency REST client for OpenAI-compatible APIs (DeepSeek Flash 4.1, OpenAI, etc.).
+
+    Implements ``ChatTransport``, loads bearer token from ``os.environ`` or ``.env`` via
+    ``Authorization: Bearer`` header (never logged), enforces JSON output via ``response_format``,
+    supports DeepSeek ``thinking`` toggle + ``reasoning_content``, and retries transient 429/5xx.
+    """
+
+    _RETRYABLE_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_key_env: str = "DEEPSEEK_API_KEY",
+        base_url: str | None = None,
+        env_paths: Sequence[Path] | None = None,
+        max_http_retries: int = 3,
+        retry_backoff_s: float = 1.0,
+    ) -> None:
+        self._api_key = api_key
+        self.api_key_env = str(api_key_env or "DEEPSEEK_API_KEY")
+        self._env_paths = list(env_paths) if env_paths is not None else None
+        self.base_url = (base_url or DEEPSEEK_DEFAULT_BASE_URL).strip().rstrip("/")
+        self.max_http_retries = max(0, int(max_http_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._no_thinking_models: set[str] = set()
+
+    def _resolve_api_key(self) -> str:
+        if self._api_key:
+            return self._api_key
+        key = load_dotenv_secret(names=(self.api_key_env,), env_paths=self._env_paths)
+        if not key:
+            raise LLMTransportError(
+                f"API key not found in env ({self.api_key_env}) or .env file"
+            )
+        self._api_key = key
+        return key
+
+    def _request_json(
+        self,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        timeout_s: float = 90.0,
+    ) -> dict[str, Any]:
+        api_key = self._resolve_api_key()
+        url = f"{self.base_url}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Authorization": f"Bearer {api_key}"}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+
+        attempts = 1 + self.max_http_retries
+        body = ""
+        for attempt in range(attempts):
+            req = urllib.request.Request(
+                url,
+                data=data,
+                headers=headers,
+                method="POST" if data is not None else "GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    body = resp.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                except Exception:
+                    pass
+                if exc.code in self._RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                    delay = self.retry_backoff_s * (2.0 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMTransportError(f"OpenAI-compat HTTP {exc.code} at {url}: {err_body}") from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt + 1 < attempts:
+                    delay = self.retry_backoff_s * (2.0 ** attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMTransportError(f"OpenAI-compat connection failed at {url}: {exc}") from exc
+
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise LLMTransportError(f"OpenAI-compat returned non-JSON from {url}: {body[:200]!r}") from exc
+        if not isinstance(parsed, dict):
+            raise LLMTransportError(f"Unexpected JSON type {type(parsed).__name__} from {url}")
+        return parsed
+
+    def chat(
+        self,
+        *,
+        model: str,
+        messages: Sequence[Mapping[str, Any]],
+        format_schema: Mapping[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        think: bool | None = None,
+        keep_alive: str | None = None,
+        timeout_s: float = 90.0,
+    ) -> OllamaChatResult:
+        del keep_alive
+        clean_msgs: list[dict[str, Any]] = []
+        for msg in messages:
+            role = str(msg.get("role", "user")).strip().lower()
+            text = str(msg.get("content", ""))
+            clean_msgs.append({"role": role, "content": text})
+
+        opts = dict(options or {})
+        payload: dict[str, Any] = {
+            "model": str(model).strip(),
+            "messages": clean_msgs,
+            "stream": False,
+        }
+        if "temperature" in opts and opts["temperature"] is not None:
+            payload["temperature"] = float(opts["temperature"])
+        if "num_predict" in opts and opts["num_predict"] is not None:
+            payload["max_tokens"] = int(opts["num_predict"])
+        if format_schema is not None:
+            payload["response_format"] = {"type": "json_object"}
+
+        if think is not None and model not in self._no_thinking_models:
+            payload["thinking"] = {"type": "enabled" if think else "disabled"}
+            if think is True and opts.get("thinking_level"):
+                payload["reasoning_effort"] = str(opts["thinking_level"]).strip().lower()
+
+        t0 = time.perf_counter()
+        try:
+            raw = self._request_json("/chat/completions", payload, timeout_s=timeout_s)
+        except LLMTransportError as exc:
+            if "HTTP 400" in str(exc) and ("thinking" in payload or "reasoning_effort" in payload):
+                self._no_thinking_models.add(model)
+                payload.pop("thinking", None)
+                payload.pop("reasoning_effort", None)
+                raw = self._request_json("/chat/completions", payload, timeout_s=timeout_s)
+            else:
+                raise
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        choices = raw.get("choices") or []
+        if not choices or not isinstance(choices[0], Mapping):
+            raise LLMTransportError(f"OpenAI-compat response missing `choices`: {str(raw)[:300]}")
+        msg_out = choices[0].get("message") or {}
+        content = str(msg_out.get("content") or "").strip()
+        thinking = str(msg_out.get("reasoning_content") or "").strip()
+
+        usage = raw.get("usage") or {}
+        prompt_toks = int(usage.get("prompt_tokens") or 0)
+        comp_toks = int(usage.get("completion_tokens") or 0)
+
+        return OllamaChatResult(
+            content=content,
+            thinking=thinking,
+            prompt_tokens=prompt_toks,
+            completion_tokens=comp_toks,
+            latency_ms=latency_ms,
+            raw=raw,
+        )
+
+
 def load_cortex_registry(path: str | Path | None = None) -> dict[str, Any]:
     reg_path = Path(path) if path is not None else DEFAULT_REGISTRY_PATH
     if not reg_path.is_file():
@@ -902,9 +1072,14 @@ def resolve_ollama_config(
                 merged[k] = entry[k]
     else:
         merged["model"] = str(model_spec)
-        if str(model_spec).strip().lower().startswith(("gemini-", "models/gemini-")):
-            merged.setdefault("backend", "gemini")
+        low_spec = str(model_spec).strip().lower()
+        if low_spec.startswith(("gemini-", "models/gemini-")):
             merged["backend"] = "gemini"
+        elif low_spec.startswith("deepseek"):
+            merged["backend"] = "deepseek"
+            merged.setdefault("api_key_env", "DEEPSEEK_API_KEY")
+            merged["api_key_env"] = "DEEPSEEK_API_KEY"
+            merged["supports_vision"] = False
 
     if overrides:
         for k, v in overrides.items():
@@ -1519,6 +1694,13 @@ class OllamaCortex:
             self.client = GeminiClient(
                 api_key_env=self.config.api_key_env,
                 base_url=self.config.base_url,
+            )
+        elif self.config.backend in ("deepseek", "openai"):
+            default_env = "DEEPSEEK_API_KEY" if self.config.backend == "deepseek" else "OPENAI_API_KEY"
+            env_name = self.config.api_key_env if self.config.api_key_env != "GEMINI_API_KEY" else default_env
+            self.client = OpenAICompatClient(
+                api_key_env=env_name,
+                base_url=self.config.resolved_base_url(),
             )
         else:
             self.client = OllamaClient(self.config.resolved_base_url())

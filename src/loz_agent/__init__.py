@@ -28,6 +28,7 @@ from .llm_cortex import (
     OllamaCortex,
     OllamaCortexStats,
     OllamaError,
+    OpenAICompatClient,
     build_response_schema,
     build_system_prompt,
     build_user_prompt,
