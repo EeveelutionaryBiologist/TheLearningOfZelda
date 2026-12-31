@@ -77,10 +77,11 @@ models:
       - "qwen4:35b*"
       - "qwen4*a3b*"
     think: false
+    rethink_thinking_level: "high"
     think_on_stall: false
     num_ctx: 8192
     num_predict: 512
-    think_num_predict: 2048
+    think_num_predict: 3072
     timeout_s: 180.0
     notes: "Local Qwen4 MoE (35B-A3B / 56B Q4_K_M, 36 GB; fast 3B active, native thinking & vision)"
 

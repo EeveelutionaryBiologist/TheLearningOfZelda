@@ -487,7 +487,7 @@ def test_gemini_client_dotenv_schema_images_and_thinking(tmp_path: Any) -> None:
 
 def test_deepseek_openai_compat_client_and_qwen4_preset(tmp_path: Any) -> None:
     """OpenAICompatClient handles DeepSeek Flash 4.1 thinking/JSON/vision-guard; qwen4-35b-a3b resolves cleanly."""
-    from loz_agent.llm_cortex import OpenAICompatClient
+    from loz_agent.llm_cortex import OllamaClient, OpenAICompatClient
 
     # 1. Preset resolution & text-only guard for deepseek-flash
     dcfg, cer_dev = resolve_ollama_config("deepseek-flash")
@@ -580,3 +580,22 @@ def test_deepseek_openai_compat_client_and_qwen4_preset(tmp_path: Any) -> None:
     cx.plan(cases["10_post_triforce_return_east"].snapshot, WakeTrigger.ROOM_ENTERED)
     assert cap_opts[0]["think"] is True and cap_opts[0]["options"]["thinking_level"] == "low"
     assert cap_opts[1]["think"] is True and cap_opts[1]["options"]["thinking_level"] == "high"
+
+    # 5. OllamaClient forwards string thinking levels ("low"/"high") and strips thinking_level from options
+    oc = OllamaClient("http://localhost:11434")
+    oc_sent: list[dict[str, Any]] = []
+
+    def _fake_oc_req(path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float = 30.0) -> dict[str, Any]:
+        oc_sent.append(dict(payload or {}))
+        return {"message": {"content": '{"reason":"ok","action":"combat"}', "thinking": "short thought"}, "prompt_eval_count": 50, "eval_count": 20}
+
+    oc._request_json = _fake_oc_req  # type: ignore[method-assign]
+    ores = oc.chat(
+        model="qwen4:35b-a3b",
+        messages=[{"role": "user", "content": "hi"}],
+        options={"temperature": 0.0, "thinking_level": "low"},
+        think=True,
+    )
+    assert oc_sent[0]["think"] == "low"
+    assert "thinking_level" not in oc_sent[0].get("options", {})
+    assert ores.thinking == "short thought"

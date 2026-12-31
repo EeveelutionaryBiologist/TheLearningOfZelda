@@ -625,10 +625,15 @@ class OllamaClient:
         }
         if format_schema is not None:
             payload["format"] = dict(format_schema)
-        if options:
-            payload["options"] = dict(options)
+        opts = dict(options or {})
+        raw_level = opts.pop("thinking_level", None)
+        if opts:
+            payload["options"] = opts
         if think is not None and model not in self._no_think_models:
-            payload["think"] = bool(think)
+            if think is True and raw_level:
+                payload["think"] = str(raw_level).strip().lower()
+            else:
+                payload["think"] = bool(think)
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
 
@@ -637,9 +642,19 @@ class OllamaClient:
             raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
         except OllamaError as exc:
             if "think" in payload and "HTTP 400" in str(exc) and "think" in str(exc).lower():
-                self._no_think_models.add(model)
-                payload.pop("think", None)
-                raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+                if isinstance(payload["think"], str):
+                    # Model accepts bool think but not string level (e.g. "low")
+                    payload["think"] = True
+                    try:
+                        raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+                    except OllamaError:
+                        self._no_think_models.add(model)
+                        payload.pop("think", None)
+                        raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+                else:
+                    self._no_think_models.add(model)
+                    payload.pop("think", None)
+                    raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
             else:
                 raise
         latency_ms = (time.perf_counter() - t0) * 1000.0
