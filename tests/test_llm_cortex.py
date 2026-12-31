@@ -549,3 +549,34 @@ def test_deepseek_openai_compat_client_and_qwen4_preset(tmp_path: Any) -> None:
     assert sent[1]["payload"]["reasoning_effort"] == "high"
     assert r_think.thinking == "Rethinking post-triforce return path..."
     assert r_fast.prompt_tokens == 220 and r_fast.completion_tokens == 55
+
+    # 4. Routine think=True with thinking_level="low" vs Milestone Rethink rethink_thinking_level="high"
+    cases = {c.name: c for c in build_offline_cases()}
+    cap_opts: list[dict[str, Any]] = []
+
+    resps = [
+        '{"reason":"ok","action":"exit_edge","dir":"W","notes":"plan"}',
+        '{"reason":"ok","action":"exit_edge","dir":"E","notes":"plan"}',
+    ]
+
+    class _CapTransport:
+        def chat(self, **kw: Any) -> OllamaChatResult:
+            cap_opts.append({"think": kw.get("think"), "options": dict(kw.get("options") or {})})
+            return OllamaChatResult(content=resps.pop(0), latency_ms=10.0)
+
+    cx = OllamaCortex(
+        OllamaConfig(
+            backend="deepseek",
+            model="deepseek-flash",
+            think=True,
+            thinking_level="low",
+            rethink_thinking_level="high",
+            rethink_on_milestone=True,
+            rethink_use_think=True,
+        ),
+        client=_CapTransport(),
+    )
+    cx.plan(cases["04_overworld_bridge_west"].snapshot, WakeTrigger.ROOM_ENTERED)
+    cx.plan(cases["10_post_triforce_return_east"].snapshot, WakeTrigger.ROOM_ENTERED)
+    assert cap_opts[0]["think"] is True and cap_opts[0]["options"]["thinking_level"] == "low"
+    assert cap_opts[1]["think"] is True and cap_opts[1]["options"]["thinking_level"] == "high"

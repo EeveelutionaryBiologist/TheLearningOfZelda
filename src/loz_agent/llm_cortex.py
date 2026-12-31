@@ -1811,7 +1811,7 @@ class OllamaCortex:
                 "num_ctx": self.config.num_ctx,
                 "num_predict": call_predict,
             }
-            if call_think is True and self.config.rethink_thinking_level:
+            if (use_milestone_think or use_stall_think) and call_think is True and self.config.rethink_thinking_level:
                 options["thinking_level"] = self.config.rethink_thinking_level
             elif self.config.thinking_level:
                 options["thinking_level"] = self.config.thinking_level

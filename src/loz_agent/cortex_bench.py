@@ -501,6 +501,8 @@ def run_goal1_benchmark(
     vision_crop_playfield: bool = False,
     rethink_on_milestone: bool = False,
     rethink_use_think: bool = True,
+    think: bool | None = None,
+    thinking_level: str | None = None,
     history_turns: int = 0,
     cerebellum_device: str | None = None,
     deterministic: bool = False,
@@ -529,6 +531,10 @@ def run_goal1_benchmark(
             "rethink_use_think": bool(rethink_use_think),
             "history_turns": history_turns,
         }
+        if think is not None:
+            overrides["think"] = bool(think)
+        if thinking_level is not None:
+            overrides["thinking_level"] = str(thinking_level)
         if cortex_kind in ("gemini", "deepseek", "openai"):
             overrides["backend"] = cortex_kind
         ollama_cfg, reg_dev = resolve_ollama_config(model_spec, overrides=overrides)
@@ -537,6 +543,11 @@ def run_goal1_benchmark(
         render_frames = ollama_cfg.vision_mode != "off"
         cortex: Cortex = OllamaCortex(ollama_cfg)
         vis_tag = f":vis={ollama_cfg.vision_mode}" if ollama_cfg.vision_mode != "off" else ""
+        th_tag = (
+            f":think={ollama_cfg.thinking_level or 'on'}"
+            if ollama_cfg.think is True
+            else ""
+        )
         rt_tag = (
             (":rethink+think" if ollama_cfg.rethink_use_think else ":rethink")
             if ollama_cfg.rethink_on_milestone
@@ -549,7 +560,7 @@ def run_goal1_benchmark(
             "ollama": "OllamaCortex",
         }
         cls_tag = cls_map.get(ollama_cfg.backend, "LLMCortex")
-        cortex_name = f"{cls_tag}({ollama_cfg.model}:{prompt_preset}:{context_mode}{vis_tag}{rt_tag})"
+        cortex_name = f"{cls_tag}({ollama_cfg.model}:{prompt_preset}:{context_mode}{vis_tag}{th_tag}{rt_tag})"
     elif cortex_kind == "algo":
         hint = (7, 3) if prompt_preset == "guided" else None
         cortex = AlgorithmicCortex(overworld_dungeon_hint=hint, return_to_start=True)
@@ -793,6 +804,19 @@ def main(argv: list[str] | None = None) -> None:
         type=_parse_bool_flag,
         help="Enable model thinking (think=True) during Milestone Rethink calls (default: true)",
     )
+    p_off.add_argument(
+        "--think",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_parse_bool_flag,
+        help="Override routine-call thinking mode (true/false)",
+    )
+    p_off.add_argument(
+        "--thinking-level",
+        default=None,
+        help="Override routine-call thinking level / reasoning_effort (e.g. minimal, low, medium, high)",
+    )
     p_off.add_argument("--out", default=None)
 
     p_g1 = sub.add_parser("goal1", help="Run live power-on Goal 1 benchmark (Start -> L1 -> Start)")
@@ -830,6 +854,19 @@ def main(argv: list[str] | None = None) -> None:
         type=_parse_bool_flag,
         help="Enable model thinking (think=True) during Milestone Rethink calls (default: true)",
     )
+    p_g1.add_argument(
+        "--think",
+        nargs="?",
+        const=True,
+        default=None,
+        type=_parse_bool_flag,
+        help="Override routine-call thinking mode (true/false)",
+    )
+    p_g1.add_argument(
+        "--thinking-level",
+        default=None,
+        help="Override routine-call thinking level / reasoning_effort (e.g. minimal, low, medium, high)",
+    )
     p_g1.add_argument("--history-turns", type=int, default=0)
     p_g1.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     p_g1.add_argument("--max-decisions", type=int, default=5000)
@@ -856,6 +893,10 @@ def main(argv: list[str] | None = None) -> None:
                 "rethink_on_milestone": bool(args.rethink_on_milestone),
                 "rethink_use_think": bool(args.rethink_use_think),
             }
+            if args.think is not None:
+                overrides["think"] = bool(args.think)
+            if args.thinking_level is not None:
+                overrides["thinking_level"] = str(args.thinking_level)
             if args.cortex in ("gemini", "deepseek", "openai"):
                 overrides["backend"] = args.cortex
             cfg, _ = resolve_ollama_config(args.model, overrides=overrides)
@@ -882,6 +923,8 @@ def main(argv: list[str] | None = None) -> None:
             vision_crop_playfield=args.vision_crop_playfield,
             rethink_on_milestone=bool(args.rethink_on_milestone),
             rethink_use_think=bool(args.rethink_use_think),
+            think=args.think,
+            thinking_level=args.thinking_level,
             history_turns=args.history_turns,
             cerebellum_device=args.cerebellum_device,
             deterministic=args.deterministic,
