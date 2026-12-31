@@ -856,11 +856,13 @@ Verified **56 / 56** unit & live emulator tests passing (`tests/test_llm_cortex.
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `gemma4:26b` (Ollama 26B-A4B Q4, `think=off`) | **100% (5/5)** | **100%** / 80% | 40% (2/5) | 20% (1/5) | 2/5 → 1/2 | 441 / 2762 / 3119 | 95.8 | 63 | 2.21 / 12.4 | 52 / 0 | **413 ms** |
 | `deepseek-flash` (DeepSeek V4.1 Flash, `think=off`) | 40% (2/5) | 40% / 20% | 20% (1/5) | 0% (0/5) | 1/2 → 0/1* | 873 / 3697 / — | **48.2** | 36 | **1.48** / 5.4 | 13 / 1 | 634 ms |
-| **`qwen4:35b-a3b`** (Ollama 56B-A3B Q4, `think=off`) | 40% (2/5) | 40% / 40% | 40% (2/5) | **40% (2/5)** | **2/2 → 2/2** | 623 / **2561 / 2819** | 70.2 | 82 | 2.30 / 6.0 | 35 / 5 | 1,776 ms |
+| `qwen4:35b-a3b` (Ollama 56B-A3B Q4, `think=off`) | 40% (2/5) | 40% / 40% | 40% (2/5) | 40% (2/5) | **2/2 → 2/2** | 623 / **2561 / 2819** | 70.2 | 82 | 2.30 / 6.0 | 35 / 5 | 1,776 ms |
+| `qwen4:35b-a3b` (Ollama 56B-A3B Q4, **`think=low`**) | 60% (3/5) | 60% / 40% | 0% (0/5)† | 0% (0/5)† | 0/3 | **410** / — / — | 60.4 | 243 | 1.95 / **4.2** | 45 / 2 | 2,254 ms |
 | **`deepseek-flash`** (V4.1 Flash, **`think=low`** / `high`) | **80% (4/5)** | **80% / 80%** | **80% (4/5)** | **80% (4/5)** | **4/4 → 4/4** | 455 / **2591 / 2885** | 77.8 | 470 | 1.73 / 5.0 | 59 / 2 | 985 ms |
-| **`gemini-helium`** (Gemini API, `MINIMAL` / `HIGH`) | **100% (5/5)** | **100% / 100%** | **100% (5/5)** | **100% (5/5)** | **5/5 → 5/5** | **409** / 2761 / 2992 | 90.2 | 116 | 1.68 / **4.6** | **0 / 0** | 1,624 ms |
+| **`gemini-helium`** (Gemini API, `MINIMAL` / `HIGH`) | **100% (5/5)** | **100% / 100%** | **100% (5/5)** | **100% (5/5)** | **5/5 → 5/5** | **409** / 2761 / 2992 | 90.2 | 116 | 1.68 / 4.6 | **0 / 0** | 1,624 ms |
 
 *\*`deepseek-flash` (`think=off`) `seed=01` navigated cleanly from `(7,3)` to `(8,7)` (1 screen from `(7,7)`), then fled East to `(11,7)` after a single `STALLED` on `EXIT:W`.*
+*†`qwen4:35b-a3b` (`think=low`) improved every orientation metric (`Entered L1 40%→60%` at `410` dec, `revisit 2.30→1.95`, `loops 6.0→4.2` — lowest of all 6 arms, `fb 5→2`) and explicitly reasoned over `warped_to_entrance=3x` memory on `seed=01`, but lost all 3 dungeon runs to combat/Wallmaster variance (`seed=00` death in `(3,3)`, `seed=01` 3× Wallmaster grabs in `(5,4)` → `time_limit`, `seed=04` Wallmaster grab at `1/6` HP).*
 
 ### 3. Key Findings — Closing In on the Sweet Spot
 
