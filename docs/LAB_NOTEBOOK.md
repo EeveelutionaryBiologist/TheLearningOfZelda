@@ -838,3 +838,36 @@ Verified **56 / 56** unit & live emulator tests passing (`tests/test_llm_cortex.
    - **Implication:** With fair `Hippocampus` geometry landmarks + `WORLD_MAP`, text-only `gemini-helium` is already at ceiling on `guided` Goal 1 (`5/5 = 100%`). Vision is likely much more informative when testing **`vague` / unguided exploration** or screens with visual-only cues (Old Man cave text, shops, visually distinct biomes) rather than duplicating already-clean structured exits/landmarks.
 3. **Verified Showcase Replay (`recordings/`):**
    - `recordings/goal1_cortex_v2_gemini_helium_verified.json` (`Text-Only seed=04`, `2,934` dec / `194.5 s`, `82` API calls, **only `2` half-hearts damage total**, `4` loops, `0` errors, `verify: ok = True`, playable with NES APU audio + full Cortex/Hippocampus stream via `loz-harness view recordings/`).
+
+---
+
+## Entry 19 — 2026-12-31: Bracketing the Cortex Intelligence Threshold — Local `qwen4:35b-a3b` vs. Cloud `deepseek-flash` (V4.1 Flash)
+
+### 1. Infrastructure & Stage-A Sanity Checks (`c4f1187`, `58 / 58` Tests Passing)
+
+- Added zero-dependency `OpenAICompatClient` (`ChatTransport`, `backend="deepseek"` / `"openai"`, `Authorization: Bearer` from `DEEPSEEK_API_KEY` in env/`.env`, `response_format={"type": "json_object"}`, DeepSeek `thinking` toggle + `reasoning_content` extraction, transient `429`/`5xx` backoff, strict `supports_vision=false` guard) and registered both `deepseek-flash` (`DeepSeek-V4.1-Flash`, text-only) and `qwen4-35b-a3b` (`qwen4:35b-a3b`, `56.4B` total / `3B` active `36 GB` Q4_K_M local Ollama MoE) in `configs/cortex_models.yaml`.
+- **Stage-A Offline (`guided` + `--rethink-on-milestone=true`, text-only):**
+  - `qwen4:35b-a3b`: **`10 / 10 (100.0%)`** (`31 s` total, `0` err/fb, `1,114 ms` p50; Rethink `2.1–6.2 s`).
+  - `deepseek-flash`: **`10 / 10 (100.0%)`** (`11 s` total, `0` err/fb, **`662 ms` p50**; Rethink `1.19–3.46 s`).
+
+### 2. Live 4-Model Capability Bracket (`seeds 0..4`, Text-Only, `guided` + `structured` + `--rethink-on-milestone=true`, Identical CPU `Cerebellum`)
+
+| Model (Backend / Routine Thinking) | Entered L1 | Map / Boom | Boss / Triforce | **Full Goal 1 (Return)** | L1→Tri→Ret | Med Dec (L1 / Tri / Ret) | Mean Calls | Tok/Call | Revisit / Loops | Err / FB | p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gemma4:26b` (Ollama 26B-A4B Q4, `think=off`) | **100% (5/5)** | **100%** / 80% | 40% (2/5) | 20% (1/5) | 2/5 → 1/2 | 441 / 2762 / 3119 | 95.8 | 63 | 2.21 / 12.4 | 52 / 0 | **413 ms** |
+| `deepseek-flash` (DeepSeek V4.1 Flash, `think=off`) | 40% (2/5) | 40% / 20% | 20% (1/5) | 0% (0/5) | 1/2 → 0/1* | 873 / 3697 / — | **48.2** | 36 | **1.48** / 5.4 | 13 / 1 | 634 ms |
+| **`qwen4:35b-a3b`** (Ollama 56B-A3B Q4, `think=off`) | 40% (2/5) | 40% / 40% | 40% (2/5) | **40% (2/5)** | **2/2 → 2/2** | 623 / **2561 / 2819** | 70.2 | 82 | 2.30 / 6.0 | 35 / 5 | 1,776 ms |
+| **`gemini-helium`** (Gemini API, `MINIMAL` / `HIGH`) | **100% (5/5)** | **100% / 100%** | **100% (5/5)** | **100% (5/5)** | **5/5 → 5/5** | **409** / 2761 / 2992 | 90.2 | 116 | 1.68 / **4.6** | **0 / 0** | 1,624 ms |
+
+*\*`deepseek-flash` `seed=01` navigated cleanly from `(7,3)` to `(8,7)` (1 screen from `(7,7)`), then fled East to `(11,7)` after a single `STALLED` on `EXIT:W`.*
+
+### 3. Key Findings — Closing In on the Sweet Spot
+
+1. **Clear local step-up from `gemma4:26b` → `qwen4:35b-a3b` on dungeon & return-home orientation:**
+   - Full Goal 1 clears doubled (`20% → 40%`), backtrack loops dropped in half (`12.4 → 6.0`), schema errors fell (`52 → 35`), and **both times `qwen4:35b-a3b` entered Level 1 (`2/2 = 100%`), it cleared the dungeon, beat Aquamentus, claimed the Triforce, and returned cleanly to `(7,7)`** — setting the fastest full LLM Goal 1 clear yet on `seed=01` (`2,712` dec / `179.8 s`; verified replay saved to `recordings/goal1_cortex_v2_qwen4_35b_verified.json`).
+   - All 3 `qwen4:35b-a3b` failures were Overworld-only: `seed=02`/`04` turned West at `(7,6)` and chased the decoy western river bridge (`bridge_EW` at `(5,6)`), while `seed=00` got trapped retrying `goto_tile` inside `(6,6)`'s shop cave after one `EXIT:S` stall.
+2. **Why `deepseek-flash` (`think=disabled` on routine turns) underperformed despite `10/10` Stage-A:**
+   - With `thinking: {"type": "disabled"}` (`36` completion tokens/call), `deepseek-flash` exhibited strong **unidirectional tunnel-vision momentum** on the Overworld (`seed=00`/`02` marched straight West `(7,6)→(2,6)` into enemies; `seed=04` reached `(8,5)` right below Level 1 and kept marching straight East `(8,5)→(12,5)`).
+   - On `seed=01`, Milestone Rethink (`thinking: enabled`) worked cleanly and routed Link all the way to `(8,7)` (1 step from home), where a single `EXIT:W` stall triggered an unthinking panic retreat East to `(11,7)`.
+3. **Emergent Hypothesis — Lightweight Per-Step Thinking (`~100` tokens) vs. Pure Non-Thinking:**
+   - Notably, `gemini-helium`'s `MINIMAL` mode still used `~116` completion tokens/call of light internal reasoning, whereas `gemma4:26b`, `qwen4:35b-a3b`, and `deepseek-flash` all ran routine calls with thinking completely **disabled** (`36–82` tok/call). Testing **`deepseek-flash` (`thinking: enabled, reasoning_effort: low`)** and/or **`qwen4:35b-a3b` (`think: "low"`)** directly separates *model scale* from *per-turn light reasoning*!
