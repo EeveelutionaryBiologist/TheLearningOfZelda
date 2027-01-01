@@ -1221,6 +1221,8 @@ def _summarize_doors(snapshot: HippocampusSnapshot, *, include_landmarks: bool =
 
         if info.get("open") or info.get("bombed"):
             status = "PASSABLE (OPEN)"
+        elif info.get("unreachable"):
+            status = "BLOCKED (UNREACHABLE from current bank; water/obstacles divide this screen)"
         elif info.get("locked"):
             status = f"PASSABLE (LOCKED; can unlock, keys={keys})" if keys > 0 else "BLOCKED (LOCKED; 0 keys)"
         elif info.get("shutter"):

@@ -516,11 +516,8 @@ def _detect_interior_blocks(grid: np.ndarray) -> list[tuple[int, int, float, flo
     return blocks
 
 
-def _are_stairs_unreachable(grid: np.ndarray, link_x: float, link_y: float, has_ladder: bool) -> bool:
-    """Return True if ``TILE_STAIRS_CAVE`` exists in ``grid`` but is BFS-unreachable from Link."""
-    stairs = np.argwhere(grid == TILE_STAIRS_CAVE)
-    if stairs.size == 0:
-        return False
+def _reachable_tile_mask(grid: np.ndarray, link_x: float, link_y: float, has_ladder: bool) -> np.ndarray:
+    """BFS flood-fill mask of tiles reachable from Link's current position on the fair 22x32 ``grid``."""
     sr = int(max(0, min(GRID_ROWS - 1, (int(link_y) - GAMEPLAY_START_Y) // 8)))
     sc = int(max(0, min(GRID_COLS - 1, int(link_x) // 8)))
     passable = (
@@ -530,7 +527,6 @@ def _are_stairs_unreachable(grid: np.ndarray, link_x: float, link_y: float, has_
     )
     if has_ladder:
         passable = passable | (grid == TILE_WATER)
-    # Seed from Link's 2x2 tile footprint (or nearest passable neighbor)
     visited = np.zeros((GRID_ROWS, GRID_COLS), dtype=np.bool_)
     q: deque[tuple[int, int]] = deque()
     for dr in (0, 1):
@@ -540,17 +536,50 @@ def _are_stairs_unreachable(grid: np.ndarray, link_x: float, link_y: float, has_
                 visited[rr, cc] = True
                 q.append((rr, cc))
     if not q:
+        for dr in (-1, 0, 1, 2):
+            for dc in (-1, 0, 1, 2):
+                rr, cc = sr + dr, sc + dc
+                if 0 <= rr < GRID_ROWS and 0 <= cc < GRID_COLS and passable[rr, cc] and not visited[rr, cc]:
+                    visited[rr, cc] = True
+                    q.append((rr, cc))
+    if not q:
         visited[sr, sc] = True
         q.append((sr, sc))
     while q:
         r, c = q.popleft()
-        if int(grid[r, c]) == TILE_STAIRS_CAVE:
-            return False
         for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
             if 0 <= nr < GRID_ROWS and 0 <= nc < GRID_COLS and not visited[nr, nc] and passable[nr, nc]:
                 visited[nr, nc] = True
                 q.append((nr, nc))
-    return True
+    return visited
+
+
+def _span_is_reachable(reach: np.ndarray, direction: str, span: tuple[int, int]) -> bool:
+    """Return True if any tile along border ``direction`` within ``span`` is in ``reach``."""
+    a, b = int(span[0]), int(span[1])
+    if direction == "N":
+        return bool(reach[0:2, a : b + 1].any())
+    if direction == "S":
+        return bool(reach[GRID_ROWS - 2 : GRID_ROWS, a : b + 1].any())
+    if direction == "W":
+        return bool(reach[a : b + 1, 0:2].any())
+    return bool(reach[a : b + 1, GRID_COLS - 2 : GRID_COLS].any())
+
+
+def _are_stairs_unreachable(
+    grid: np.ndarray,
+    link_x: float,
+    link_y: float,
+    has_ladder: bool,
+    *,
+    reach_mask: np.ndarray | None = None,
+) -> bool:
+    """Return True if ``TILE_STAIRS_CAVE`` exists in ``grid`` but is BFS-unreachable from Link."""
+    stairs = grid == TILE_STAIRS_CAVE
+    if not bool(stairs.any()):
+        return False
+    reach = reach_mask if reach_mask is not None else _reachable_tile_mask(grid, link_x, link_y, has_ladder)
+    return not bool((reach & stairs).any())
 
 
 def extract_geometry_landmarks(
@@ -1012,6 +1041,7 @@ class Hippocampus:
         self._damage_since_cortex: int = 0
         self._prev_enemies_total: int = 0
         self._seen_enemies_this_visit: bool = False
+        self._threat_wakes_in_room: int = 0
         self._clear_settle_countdown: int = -1
         self._prev_pickup_sig: set[tuple[str, int, int]] = set()
         self._alerted_hv_drops: set[tuple[str, int, int]] = set()
@@ -1546,6 +1576,7 @@ class Hippocampus:
             rm.state = "current"
             rm.visit_count += 1
             self._seen_enemies_this_visit = enemies_total > 0
+            self._threat_wakes_in_room = 0
             self._clear_settle_countdown = -1
             self._stalled_in_room.clear()
             self._alerted_hv_drops.clear()
@@ -1601,15 +1632,22 @@ class Hippocampus:
         # Trigger priority evaluation
         trigger: WakeTrigger | None = None
 
-        # 1. Room clear settle finished
+        # 1. Room clear settle finished (on Overworld, don't interrupt active EXIT_EDGE when Zora dives underwater!)
+        ow_exiting = (
+            self.current_loc[0] == "overworld"
+            and self.active_intent is not None
+            and self.active_intent.mode == IntentMode.EXIT_EDGE
+        )
         if self._clear_settle_countdown > 0:
             self._clear_settle_countdown -= 1
             if self._clear_settle_countdown == 0:
                 self._clear_settle_countdown = -1
-                trigger = WakeTrigger.ROOM_CLEARED
+                if not ow_exiting:
+                    trigger = WakeTrigger.ROOM_CLEARED
         elif self._clear_settle_countdown == 0:
             self._clear_settle_countdown = -1
-            trigger = WakeTrigger.ROOM_CLEARED
+            if not ow_exiting:
+                trigger = WakeTrigger.ROOM_CLEARED
 
         # 2. Mid-combat HIGH_VALUE_DROP preemption (Clock / Fairy / Heart / Bomb / Treasure)
         cur_pickup_sig = self._pickup_sig(self.current_pickups)
@@ -1627,10 +1665,13 @@ class Hippocampus:
                     trigger = WakeTrigger.HIGH_VALUE_DROP
                     break
 
-        # 3. THREAT_APPEARED while executing non-COMBAT intent (e.g. spawn clouds materialized)
+        # 3. THREAT_APPEARED while executing non-COMBAT intent (cap to 1 per Overworld visit so Zora dive/resurface cannot loop!)
         if trigger is None and enemies_total > 0 and self._prev_enemies_total == 0:
             if self.active_intent is not None and self.active_intent.mode != IntentMode.COMBAT:
-                trigger = WakeTrigger.THREAT_APPEARED
+                allow_threat = (self.current_loc[0] != "overworld") or (self._threat_wakes_in_room == 0)
+                if allow_threat:
+                    self._threat_wakes_in_room += 1
+                    trigger = WakeTrigger.THREAT_APPEARED
 
         # 4. PICKUP_APPEARED while room has 0 enemies (e.g. cave Sword finished scrolling, or delayed Key!)
         if trigger is None and enemies_total == 0 and new_pickups:
@@ -1698,6 +1739,25 @@ class Hippocampus:
         in_cellar = self.current_loc[3] == "cellar"
 
         doors = self._decode_doors(exits, grid, is_overworld=is_ow, in_cave=in_cave, in_cellar=in_cellar)
+        reach_mask: np.ndarray | None = None
+        if not in_cave and not in_cellar:
+            reach_mask = _reachable_tile_mask(
+                grid,
+                float(self.player["x"]),
+                float(self.player["y"]),
+                bool(self.player["has_ladder"]),
+            )
+            # Fair reachability filter on Overworld screens divided by rivers/lakes/cliffs
+            if is_ow and int(reach_mask.sum()) >= 4:
+                for d, info in doors.items():
+                    if info["present"] and info["open"] and info["spans"]:
+                        ok_spans = [sp for sp in info["spans"] if _span_is_reachable(reach_mask, d, sp)]
+                        if ok_spans:
+                            info["spans"] = ok_spans
+                        else:
+                            info["open"] = False
+                            info["unreachable"] = True
+                            info["spans"] = []
         self.current_doors = doors
         rm.doors = doors
         rm.has_shutter = any(info["present"] and info["shutter"] for info in doors.values())
@@ -1730,6 +1790,7 @@ class Hippocampus:
                 float(self.player["x"]),
                 float(self.player["y"]),
                 bool(self.player["has_ladder"]),
+                reach_mask=reach_mask,
             )
         else:
             rm.stairs_unreachable = False
@@ -1894,9 +1955,19 @@ class Hippocampus:
         label: str = "",
     ) -> None:
         """Record a Cortex decision and reset per-intent progress trackers."""
+        same_room_same_intent = (
+            self.active_intent is not None
+            and not self.last_room_entered
+            and trigger not in (WakeTrigger.EPISODE_START, WakeTrigger.ROOM_ENTERED, WakeTrigger.STALLED)
+            and self._intent_tag(intent) == self._intent_tag(self.active_intent)
+        )
         self.active_intent = intent
-        self._intent_start_decision = self.decision_idx
-        self._last_progress_decision = self.decision_idx
+        if not same_room_same_intent:
+            self._intent_start_decision = self.decision_idx
+            self._last_progress_decision = self.decision_idx
+            px = float(self.player.get("x", 128.0))
+            py = float(self.player.get("y", 148.0))
+            self._best_dist = math.hypot(intent.tx - px, intent.ty - py)
         self._plan_clock_s = self.clock_s
         self._plan_hp_half = int(self.player.get("hp_half", 6))
         self._plan_inv = self._current_inv_state()
@@ -1905,9 +1976,6 @@ class Hippocampus:
         else:
             self._pending_milestone_events.clear()
             self._milestone_carryover_used = False
-        px = float(self.player.get("x", 128.0))
-        py = float(self.player.get("y", 148.0))
-        self._best_dist = math.hypot(intent.tx - px, intent.ty - py)
         self._bomb_seen_since_plan = False
         self._target_pickup_seen_since_plan = any(
             math.hypot(p["x"] - intent.tx, p["y"] - intent.ty) <= 18.0

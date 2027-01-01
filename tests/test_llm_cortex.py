@@ -937,3 +937,41 @@ def test_editable_objective_lifecycle_lock_and_fallback_carryover() -> None:
     state_obj = json.loads(up.split("STATE_JSON:\n", 1)[1])
     assert "objective" not in state_obj
     assert "notes" not in state_obj
+
+
+def test_overworld_bank_reachability_and_zora_wake_suppression() -> None:
+    """Verify fair BFS reachability marks (5,5) West exit unreachable from East bank & stops Zora wake spam."""
+    from loz_agent.cortex_bench import _make_obs
+
+    # 1. Live Overworld (5,5) from East bank (0_55s_0): river bisects screen -> W is UNREACHABLE, S drops (4,9)
+    sess = ZeldaSession(seed=0)
+    out_55 = sess.reset(state="0_55s_0", seed=0)
+    hip = Hippocampus()
+    hip.observe(out_55.obs)
+    snap_55 = hip.snapshot()
+    assert snap_55.current_doors["W"]["open"] is False
+    assert snap_55.current_doors["W"].get("unreachable") is True
+    assert snap_55.current_doors["E"]["open"] is True
+    assert snap_55.current_doors["S"]["open"] is True
+    assert (4, 9) not in snap_55.current_doors["S"]["spans"]
+    p55 = build_user_prompt(snap_55, WakeTrigger.ROOM_ENTERED)
+    assert "DOORS_HERE (PASSABLE: S, E):" in p55
+    assert "BLOCKED (UNREACHABLE from current bank" in p55
+
+    # 2. Overworld Zora dive/resurface while EXIT_EDGE is active must not spam ROOM_CLEARED or repeated THREAT_APPEARED
+    hip2 = Hippocampus(clear_settle_decisions=1)
+    ow_doors = {"E": (True, True, False, False)}
+    tr0 = hip2.observe(_make_obs(is_ow=1, col=5, row=5, sword_tier=1, doors=ow_doors, enemies=[]))
+    assert tr0 == WakeTrigger.EPISODE_START
+    hip2.record_plan(Intent.exit_edge("E"), tr0)
+    # Zora surfaces -> allowed once
+    tr1 = hip2.observe(_make_obs(is_ow=1, col=5, row=5, sword_tier=1, fresh_room=False, doors=ow_doors, enemies=[(17, 100.0, 100.0)]))
+    assert tr1 == WakeTrigger.THREAT_APPEARED
+    hip2.record_plan(Intent.exit_edge("E"), tr1)
+    # Zora dives underwater -> must NOT wake ROOM_CLEARED during Overworld EXIT_EDGE
+    tr2 = hip2.observe(_make_obs(is_ow=1, col=5, row=5, sword_tier=1, fresh_room=False, doors=ow_doors, enemies=[]))
+    tr3 = hip2.observe(_make_obs(is_ow=1, col=5, row=5, sword_tier=1, fresh_room=False, doors=ow_doors, enemies=[]))
+    assert tr2 is None and tr3 is None
+    # Zora resurfaces a second time -> must NOT wake THREAT_APPEARED again in same screen visit
+    tr4 = hip2.observe(_make_obs(is_ow=1, col=5, row=5, sword_tier=1, fresh_room=False, doors=ow_doors, enemies=[(17, 100.0, 100.0)]))
+    assert tr4 is None
