@@ -51,12 +51,20 @@ DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parents[2] / "configs" / "corte
 
 B_ITEM_CHOICES = ("none", "boomerang", "bomb", "arrow", "candle")
 
+_OBJECTIVE_SCHEMA_PROP: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        'Your active phase objective (<= 200 chars, updated ONLY on MILESTONE_RETHINK): '
+        'one sentence in the form "<what> - done when <visible fact>".'
+    ),
+}
+
 _NOTES_SCHEMA_PROP: dict[str, Any] = {
     "type": "string",
     "description": (
-        "Strategy-only scratchpad (<= 512 chars): current macro subgoal and routing plan only "
-        "(e.g., 'exploring northeast to find bridge; save 1 key for locked door toward Triforce'). "
-        "NEVER duplicate coords, HP, inventory, or history facts already in STATE_JSON."
+        "How you will achieve OBJECTIVE (<= 512 chars, persisted across stateless calls): "
+        "route, target coordinates/landmarks, and things to avoid. "
+        "Avoid repeating transient HP, inventory, or past history already in STATE_JSON."
     ),
 }
 
@@ -71,23 +79,32 @@ def build_response_schema(
     allow_enter_cave: bool = True,
     block_count: int | None = None,
     require_notes: bool = False,
+    include_objective: bool = False,
+    require_objective: bool = False,
 ) -> dict[str, Any]:
     """Discriminated-union (``oneOf``) JSON Schema for structured decoding.
 
     Placing ``reason`` first provides a concise micro-CoT before committing to ``action``.
-    When snapshot-derived action masks are provided (``passable_dirs``, ``b_item_choices``,
-    ``pickup_indices``, ``allow_enter_cave``, ``block_count``), illegal variants/directions
-    are pruned directly in the grammar—mirroring Cerebellum's fair ``allow_move`` mask
-    without adding any strategic rails.
+    On ``MILESTONE_RETHINK`` turns (``include_objective=True``), ``objective`` and ``notes``
+    are placed BEFORE ``action`` so the model commits its updated phase plan prior to acting.
     """
     def _variant(action_name: str, extra_props: dict[str, Any], extra_req: list[str]) -> dict[str, Any]:
         props: dict[str, Any] = {
             "reason": {"type": "string"},
-            "action": {"const": action_name},
         }
+        req = ["reason"]
+        if include_objective:
+            props["objective"] = dict(_OBJECTIVE_SCHEMA_PROP)
+            if require_objective:
+                req.append("objective")
+            if include_notes:
+                props["notes"] = dict(_NOTES_SCHEMA_PROP)
+                if require_notes:
+                    req.append("notes")
+        props["action"] = {"const": action_name}
         props.update(extra_props)
-        req = ["reason", "action", *extra_req]
-        if include_notes:
+        req.extend(["action", *extra_req])
+        if include_notes and not include_objective:
             props["notes"] = dict(_NOTES_SCHEMA_PROP)
             if require_notes:
                 req.append("notes")
@@ -213,6 +230,8 @@ def build_response_schema_for_snapshot(
     include_notes: bool = True,
     enable_bomb_wall: bool = True,
     require_notes: bool = False,
+    include_objective: bool = False,
+    require_objective: bool = False,
 ) -> dict[str, Any]:
     """Build a strictly Vision-fair JSON Schema constrained to actions currently legal in ``snapshot``."""
     rm = snapshot.current_room_mem
@@ -241,6 +260,8 @@ def build_response_schema_for_snapshot(
         allow_enter_cave=can_enter,
         block_count=blk_count,
         require_notes=require_notes,
+        include_objective=include_objective,
+        require_objective=require_objective,
     )
 
 
@@ -257,23 +278,34 @@ _SHARED_SYSTEM_HEADER = (
 
 GOAL_INSTRUCTIONS: dict[str, str] = {
     "vague": (
-        "QUEST GOAL: Acquire a weapon, explore the Overworld to find and enter the first dungeon, "
-        "clear the dungeon to obtain the Triforce piece (which warps you back to the Overworld), "
-        "and then return to your exact starting screen.\n\n"
+        "MISSION (fixed): Acquire a weapon, get the Triforce piece from Level 1, then return to START.\n\n"
     ),
     "guided": (
-        "QUEST GOAL & LANDMARK DIRECTIONS: First, enter the cave on your starting screen to claim the Sword "
-        "(do NOT wander without a weapon). Next, travel generally north across the Overworld toward the large lake "
-        "(look for water_lake / water landmarks), find the bridge heading west onto an island (bridge_W -> island), "
-        "and enter the entrance on that island to reach Level 1. Inside the dungeon, clear enemy rooms (some keys "
-        "and items drop only after all enemies in a room are defeated!), collect keys, Map, Compass (which marks the "
-        "Triforce room T), defeat the dungeon boss, claim the Triforce piece (which warps you back outside), "
-        "and finally travel south back to your starting screen.\n\n"
+        "MISSION (fixed): Get the Triforce piece from Level 1, then return to START.\n"
+        "WORLD HINTS: A Sword lies in the cave on your starting screen. Level 1 sits on an island across a large lake "
+        "generally north of START—look for `water_lake` landmarks and a `LAKE_BRIDGE` heading west onto an island "
+        "(`bridge_W` -> `island`; skip narrow `RIVER_BRIDGE` stream crossings). Inside dungeons, clearing all enemies "
+        "in a room can drop keys/items or open Shutters, and the Compass marks the Triforce room `T`.\n\n"
     ),
 }
 
 _SHARED_SYSTEM_RULES = (
-    "Respond ONLY with a single JSON object (put concise `reason` <= 14 words FIRST, then `action` + required fields):\n"
+    "HOW THIS INTERFACE WORKS:\n"
+    "- Stateless calls: Each call starts fresh with NO memory of prior reasoning—you remember ONLY `OBJECTIVE`, `NOTES`, "
+    "`WORLD_MAP`, and `recent_history`.\n"
+    "- `MISSION` (fixed): overall goal of the run.\n"
+    '- `OBJECTIVE` (yours; change it ONLY on `MILESTONE_RETHINK`): one sentence, "<what> - done when <visible fact>".\n'
+    "- `NOTES` (yours; optional on any turn, omit to keep unchanged): how you will do it—route, coordinates, things to avoid.\n"
+    "- `TRIGGER` meanings: `episode_start` (run start), `room_entered` (entered a new screen/room/cave), "
+    "`threat_appeared` (enemy/boss appeared), `high_value_drop` (Clock/Fairy/Heart/Bomb dropped mid-fight), "
+    "`pickup_appeared` (item spawned, e.g. after clearing a room), `room_cleared` (all enemies in room defeated), "
+    "`intent_completed` (previous `pickup`/`push_block`/`goto_tile` finished), `damage_spike` (took heavy damage), "
+    "`stalled` (previous action made no progress—see Rule 8).\n"
+    "- Landmarks: `LANDMARKS_HERE` describes features ON THIS CURRENT SCREEN (e.g., `bridge_<dir>` = a bridge at THIS "
+    "screen's `<dir>` border, NOT 'travel `<dir>` to find one'; `water_lake` = large lake water here; `island` = this screen "
+    "is an island). `DOORS_HERE` `landmarks=[...]` describes features already observed on the neighboring screen in that direction.\n\n"
+    "Respond ONLY with a single JSON object (put concise `reason` <= 14 words FIRST; on MILESTONE_RETHINK include `objective` "
+    "and `notes` BEFORE `action`):\n"
     '- {"reason":"...","action":"combat","b_item":"none|boomerang|bomb|arrow|candle"} -> Fight enemies/boss in current room '
     '(b_item optional; default "none" uses Sword; only pick a b_item you own!).\n'
     '- {"reason":"...","action":"exit_edge","dir":"N|S|W|E"} -> Leave current screen/room via a PASSABLE direction in DOORS_HERE '
@@ -284,26 +316,33 @@ _SHARED_SYSTEM_RULES = (
     '(used in cleared dungeon rooms when a SHUTTER door is closed or stairs are enclosed!).\n'
     '- {"reason":"...","action":"bomb_wall","dir":"N|S|W|E"} -> Bomb a dungeon wall (requires bombs >= 1).\n'
     '- {"reason":"...","action":"goto_tile","col":0..31,"row":0..21} -> Walk to an open `.` tile on ROOM_MAP (use for stall detours).\n'
-    '- Optional "notes": STRATEGY-ONLY scratchpad (<= 512 chars, persisted across calls; omit to keep unchanged). '
-    "Keep ONLY your current macro plan/hypothesis; NEVER duplicate coords, HP, inventory, or past outcomes.\n\n"
+    '- "objective": Required ONLY on `MILESTONE_RETHINK` (<= 200 chars, "<what> - done when <visible fact>"); omit on normal turns.\n'
+    '- Optional "notes": How you will achieve OBJECTIVE (<= 512 chars, persisted across calls; omit to keep unchanged). '
+    "Record route, target coordinates/landmarks, and things to avoid; avoid repeating transient HP, inventory, or past history already in STATE_JSON.\n\n"
     "Key Tactical & Strategic Rules:\n"
     "1. SWORD FIRST: If `sword_tier == 0`, prioritize entering the cave on your starting screen and picking up the sword immediately.\n"
     "2. CAVES: Inside a cave (`in_cave=true`), pick up any free weapon/item in PICKUPS_HERE; once collected (or if none), `exit_edge` `S`.\n"
     "3. OVERWORLD ROUTING: You do NOT need to fight every Overworld enemy—if you already have a Sword and are traveling, "
-    "you may `exit_edge` straight through hostile Overworld screens (Cerebellum dodges while crossing) OR fight if blocked/low HP. "
-    "Use `WORLD_MAP` (col increases East, row decreases North!) and `landmarks` (water, bridges, islands, caves) to navigate without looping.\n"
-    "4. DUNGEON COMBAT & DROPS: On `TRIGGER: high_value_drop` (Clock/Fairy/Heart/Bomb dropped mid-fight), IMMEDIATELY choose "
-    "`pickup` on that drop (Cerebellum dodges while grabbing it!) and resume `combat` afterward. Otherwise, in an UNCLEARED "
-    "dungeon room (`enemies_total > 0`), usually choose `combat`—killing all enemies often spawns a hidden Key, Boomerang, "
-    "Heart Container, or opens Shutters!\n"
-    "5. DUNGEON PROGRESSION: Always collect Keys, Map, Compass, Boomerang, Heart Container, and Triforce (`room_treasure` / `triforce`) "
-    "when visible in PICKUPS_HERE. Do NOT exit the dungeon entrance `S` back to the Overworld before claiming the Triforce! "
-    "Once `has_compass=true`, route toward `triforce_coord` (`T` on WORLD_MAP), unlocking LOCKED doors when `keys > 0`.\n"
-    "6. PUZZLES & SHUTTERS: In a cleared dungeon room (`enemies_total == 0`) with a closed SHUTTER door or `stairs_unreachable=true` "
-    "and blocks listed in BLOCKS_HERE, use `push_block` (try an untried block/direction).\n"
+    "you may `exit_edge` straight through hostile Overworld screens (Cerebellum dodges while crossing) OR fight only if enemies "
+    "block your path. At low HP (`<= 2` half-hearts), avoid unnecessary fights when a passable exit is open. "
+    "Use `WORLD_MAP` (col increases East, row decreases North!), `BEARINGS`, and landmarks to navigate without looping.\n"
+    "4. PICKUPS BEFORE COMBAT: If a collectible progression or survival pickup is visible in PICKUPS_HERE—Key, Map, Compass, "
+    "Boomerang, Heart Container, Triforce (`room_treasure`/`triforce`), or a `high_value_drop` (Clock/Fairy/Heart/Bomb)—choose "
+    "`pickup` FIRST, even if enemies are present (Cerebellum dodges while grabbing it; only fall back to `combat` if enemies "
+    "block or stall the grab).\n"
+    "5. DUNGEON COMBAT & PROGRESSION: Once no priority pickup is waiting in PICKUPS_HERE, in an UNCLEARED dungeon room "
+    "(`enemies_total > 0`) usually choose `combat`—killing all enemies often spawns a hidden Key, Boomerang, Heart Container, "
+    "or opens Shutters. Exception: in rooms that have warped you back (`warped_to_entrance`) or at low HP (`<= 2` half-hearts) "
+    "when a passable exit is open, you may `exit_edge` past enemies instead of fighting. Do NOT exit the dungeon entrance `S` "
+    "back to the Overworld before claiming the Triforce! Once `has_compass=true`, route toward `triforce_coord` (`T` on WORLD_MAP), "
+    "unlocking LOCKED doors when `keys > 0`.\n"
+    "6. PUZZLES & SHUTTERS: In a cleared dungeon room (`enemies_total == 0`) when DOORS_HERE shows a closed SHUTTER door or "
+    'CAVE_HERE says "BLOCKED by blocks", use `push_block` on a block from BLOCKS_HERE (try an untried block/direction).\n'
     "7. RETURN HOME: Once `ledger.triforce_warps >= 1`, head back across the Overworld to `ledger.start_loc`!\n"
-    "8. STALLED RECOVERY: Check `stalled_in_room` and `recent_history` outcomes. Never repeat an action that just stalled; "
-    "pick a different passable door, another span_idx, or a walkable `.` `goto_tile` detour around obstacles."
+    "8. STALLED RECOVERY: Check `stalled_in_room` and `recent_history` outcomes. Do not immediately repeat the exact action "
+    "that just stalled: try a different passable door or another `span_idx` if available. If obstacles block the border OR "
+    "every passable exit has already stalled, use `goto_tile` to walk to an open `.` tile on `ROOM_MAP` closer to the target "
+    "opening (or `combat` if enemies are body-blocking you) to clear the jam, then try `exit_edge` again."
 )
 
 
@@ -457,6 +496,8 @@ class OllamaConfig:
     rethink_on_milestone: bool = False
     rethink_use_think: bool = True
     think_num_predict: int = 1536
+    use_format_schema: bool = True      # False for Ollama parsers (e.g. nemochonk) where `format` suppresses thinking
+    can_disable_think: bool = True      # False for models that reject `think: false` (e.g. mistral-5-nano)
     timeout_s: float = 120.0
     max_retries: int = 1
     include_room_map: bool = True
@@ -512,6 +553,8 @@ class OllamaConfig:
             "think_on_stall": self.think_on_stall,
             "rethink_on_milestone": bool(self.rethink_on_milestone),
             "rethink_use_think": bool(self.rethink_use_think),
+            "use_format_schema": bool(self.use_format_schema),
+            "can_disable_think": bool(self.can_disable_think),
             "room_map_mode": self.room_map_mode,
             "include_world_map": self.include_world_map,
             "include_notes": self.include_notes,
@@ -534,6 +577,7 @@ class OllamaChatResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: float = 0.0
+    done_reason: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -557,6 +601,8 @@ class OllamaClient:
     def __init__(self, base_url: str | None = None) -> None:
         self.base_url = normalize_ollama_base_url(base_url)
         self._no_think_models: set[str] = set()
+        self._bool_only_think_models: set[str] = set()
+        self._no_false_think_models: set[str] = set()
 
     def _request_json(
         self,
@@ -630,8 +676,10 @@ class OllamaClient:
         if opts:
             payload["options"] = opts
         if think is not None and model not in self._no_think_models:
-            if think is True and raw_level:
+            if think is True and raw_level and model not in self._bool_only_think_models:
                 payload["think"] = str(raw_level).strip().lower()
+            elif think is False and model in self._no_false_think_models:
+                payload["think"] = "low"
             else:
                 payload["think"] = bool(think)
         if keep_alive is not None:
@@ -643,8 +691,19 @@ class OllamaClient:
         except OllamaError as exc:
             if "think" in payload and "HTTP 400" in str(exc) and "think" in str(exc).lower():
                 if isinstance(payload["think"], str):
-                    # Model accepts bool think but not string level (e.g. "low")
+                    # Model accepts bool think but not string level (e.g. gemma4:26b rejects "low")
+                    self._bool_only_think_models.add(model)
                     payload["think"] = True
+                    try:
+                        raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+                    except OllamaError:
+                        self._no_think_models.add(model)
+                        payload.pop("think", None)
+                        raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
+                elif payload["think"] is False:
+                    # Model requires thinking enabled (e.g. mistral-5-nano only supports low/true/high/max)
+                    self._no_false_think_models.add(model)
+                    payload["think"] = "low"
                     try:
                         raw = self._request_json("/api/chat", payload, timeout_s=timeout_s)
                     except OllamaError:
@@ -668,6 +727,7 @@ class OllamaClient:
             prompt_tokens=int(raw.get("prompt_eval_count") or 0),
             completion_tokens=int(raw.get("eval_count") or 0),
             latency_ms=latency_ms,
+            done_reason=str(raw.get("done_reason") or ""),
             raw=raw,
         )
 
@@ -870,6 +930,7 @@ class GeminiClient:
             prompt_tokens=prompt_toks,
             completion_tokens=cand_toks + thought_toks,
             latency_ms=latency_ms,
+            done_reason=str(candidates[0].get("finishReason") or ""),
             raw=raw,
         )
 
@@ -1034,6 +1095,7 @@ class OpenAICompatClient:
             prompt_tokens=prompt_toks,
             completion_tokens=comp_toks,
             latency_ms=latency_ms,
+            done_reason=str(choices[0].get("finish_reason") or ""),
             raw=raw,
         )
 
@@ -1079,6 +1141,8 @@ def resolve_ollama_config(
             "num_ctx",
             "num_predict",
             "think_num_predict",
+            "use_format_schema",
+            "can_disable_think",
             "timeout_s",
             "temperature",
             "supports_vision",
@@ -1382,10 +1446,21 @@ def build_user_prompt(
             cleaned_hist.append(r2)
         state["recent_history"] = cleaned_hist
 
-    # Keep STATE_JSON lean (DOORS/PICKUPS/ENEMIES are summarized cleanly above)
+    # Keep STATE_JSON lean (DOORS/PICKUPS/ENEMIES and top-level OBJECTIVE/NOTES are summarized cleanly above)
     state.pop("enemies", None)
     state.pop("pickups", None)
     state.pop("doors", None)
+    state.pop("notes", None)
+    state.pop("objective", None)
+
+    # Sanitize equipped_b for prompt display only (NES initializes B-slot to boomerang even when unowned)
+    p_state = state.get("player")
+    if isinstance(p_state, dict):
+        eq_b = str(p_state.get("equipped_b") or "none").strip().lower()
+        if eq_b in ("boomerang", "bomb", "arrow", "candle") and eq_b not in _usable_b_items(snapshot):
+            p_state = dict(p_state)
+            p_state["equipped_b"] = "none"
+            state["player"] = p_state
 
     loc = snapshot.current_loc
     island_note = " [ON ISLAND]" if "island" in snapshot.current_room_mem.landmarks else ""
@@ -1393,12 +1468,15 @@ def build_user_prompt(
     if milestone_rethink:
         ev_str = ", ".join(str(e) for e in milestone_rethink)
         parts.append(
-            f"MILESTONE_RETHINK (events: {ev_str}): A major progression, layer, or warp transition just occurred.\n"
-            "Before choosing your next action, step back and rethink your overall situation against the QUEST GOAL:\n"
-            "1. Identify what major objective or setback just happened, and what your NEW macro-objective is now.\n"
-            "2. Review your previous `notes` in STATE_JSON: discard any outdated instructions from the prior phase "
-            "and write a clear, updated progression plan in `notes` for this next phase."
+            f"MILESTONE_RETHINK (events: {ev_str}):\n"
+            "Compare OBJECTIVE with MISSION and the current state. If OBJECTIVE is empty, done, or wrong, "
+            'write the next `objective` ("<what> - done when <visible fact>") and update `notes` '
+            "(route, coordinates, things to avoid) BEFORE choosing an action."
         )
+    if include_notes:
+        obj_txt = snapshot.objective if snapshot.objective else "(none yet)"
+        notes_txt = snapshot.notes if snapshot.notes else "(none)"
+        parts.append(f"OBJECTIVE: {obj_txt}\nNOTES: {notes_txt}")
     passable_hdr = ", ".join(_passable_doors(snapshot)) or "none"
     header_line = (
         f"TRIGGER: {trigger.value} | LOCATION: {loc[0]} col={loc[1]} row={loc[2]} ({loc[3]}){island_note} "
@@ -1511,13 +1589,24 @@ def _validate_b_item(b_item: str, snapshot: HippocampusSnapshot) -> tuple[bool, 
     raise CortexValidationError(f"unknown b_item {b_item!r}; must be one of {list(B_ITEM_CHOICES)}")
 
 
-def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> CortexDecision:
+def parse_cortex_response(
+    raw_text: str,
+    snapshot: HippocampusSnapshot,
+    *,
+    require_objective: bool = False,
+) -> CortexDecision:
     """Parse and strictly validate LLM JSON into a grounded ``CortexDecision``."""
     obj = _extract_json_object(raw_text)
     action = str(obj.get("action", "")).strip().lower()
     reason = str(obj.get("reason", "")).strip()[:160]
     notes_raw = obj.get("notes", None)
     notes = str(notes_raw).strip() if notes_raw is not None else ""
+    obj_raw = obj.get("objective", None)
+    objective = " ".join(str(obj_raw).strip().split())[:200] if obj_raw is not None else ""
+    if require_objective and not objective:
+        raise CortexValidationError(
+            'MILESTONE_RETHINK requires a non-empty `objective` string ("<what> - done when <visible fact>")'
+        )
 
     if action == "combat":
         b_item = str(obj.get("b_item", "none") or "none")
@@ -1525,6 +1614,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.combat(allow_b_item=allow_b, allow_bombs=allow_bombs, equip_b_item=equip),
             notes=notes,
+            objective=objective,
             label=f"llm_combat_{b_item}" if b_item != "none" else "llm_combat",
             reason=reason or "llm combat",
         )
@@ -1561,6 +1651,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.exit_edge(d_raw, span=chosen_span),
             notes=notes,
+            objective=objective,
             label=f"llm_exit_{d_raw}",
             reason=reason or f"exit {d_raw}",
         )
@@ -1580,6 +1671,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.goto_point(float(pk["x"]), float(pk["y"])),
             notes=notes,
+            objective=objective,
             label=f"llm_pickup_{pk['name']}",
             reason=reason or f"pickup {pk['name']}",
         )
@@ -1595,6 +1687,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.goto_point(float(rm.cave_xy[0]), float(rm.cave_xy[1])),
             notes=notes,
+            objective=objective,
             label="llm_enter_cave",
             reason=reason or "enter cave/dungeon",
         )
@@ -1615,6 +1708,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.push_block(bx, by, d_raw),
             notes=notes,
+            objective=objective,
             label=f"llm_push_{bi}_{d_raw}",
             reason=reason or f"push block {bi} {d_raw}",
         )
@@ -1637,6 +1731,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.bomb_point(tx, ty, equip_b_item="bomb"),
             notes=notes,
+            objective=objective,
             label=f"llm_bomb_wall_{d_raw}",
             reason=reason or f"bomb {d_raw} wall",
         )
@@ -1670,6 +1765,7 @@ def parse_cortex_response(raw_text: str, snapshot: HippocampusSnapshot) -> Corte
         return CortexDecision(
             intent=Intent.goto_point(tx, ty),
             notes=notes,
+            objective=objective,
             label=f"llm_tile_{col}_{row}",
             reason=reason or f"goto tile ({col},{row})",
         )
@@ -1824,18 +1920,23 @@ class OllamaCortex:
         if use_milestone_rethink:
             self.stats.milestone_rethinks += 1
         req_notes = self.config.include_notes and use_milestone_rethink
+        req_objective = self.config.include_notes and use_milestone_rethink
         if self.config.constrain_schema_actions:
             schema = build_response_schema_for_snapshot(
                 snapshot,
                 include_notes=self.config.include_notes,
                 enable_bomb_wall=self.config.enable_bomb_wall,
                 require_notes=req_notes,
+                include_objective=req_objective,
+                require_objective=req_objective,
             )
         else:
             schema = build_response_schema(
                 include_notes=self.config.include_notes,
                 enable_bomb_wall=self.config.enable_bomb_wall,
                 require_notes=req_notes,
+                include_objective=req_objective,
+                require_objective=req_objective,
             )
         attach_img = self._should_attach_image(snapshot, trigger)
         user_prompt = build_user_prompt(
@@ -1877,35 +1978,53 @@ class OllamaCortex:
         last_err = ""
         last_raw = ""
         last_thinking = ""
+        last_done_reason = ""
+        attempt_thinkings: list[str] = []
         last_lat_ms = 0.0
         prompt_toks = 0
         comp_toks = 0
         attempts = 1 + max(0, int(self.config.max_retries))
+        call_schema = schema if self.config.use_format_schema else None
 
         for attempt in range(attempts):
             if attempt > 0:
                 self.stats.retries += 1
             self.stats.calls += 1
-            call_think = False if (attempt > 0 and base_think is True) else base_think
+            if attempt > 0:
+                if base_think is True and self.config.can_disable_think:
+                    call_think = False
+                    call_level: str | None = None
+                else:
+                    call_think = base_think
+                    # Downgrade rethink high/max to routine low on retry when thinking cannot be disabled
+                    call_level = self.config.thinking_level or ("low" if call_think is True else None)
+            else:
+                call_think = base_think
+                if (use_milestone_think or use_stall_think) and call_think is True and self.config.rethink_thinking_level:
+                    call_level = self.config.rethink_thinking_level
+                elif self.config.thinking_level:
+                    call_level = self.config.thinking_level
+                else:
+                    call_level = None
+
+            base_predict = max(int(self.config.num_predict), 512) if use_milestone_rethink else int(self.config.num_predict)
             call_predict = (
-                max(int(self.config.num_predict), int(self.config.think_num_predict))
-                if call_think is True
-                else int(self.config.num_predict)
+                max(base_predict, int(self.config.think_num_predict))
+                if (call_think is True or not self.config.can_disable_think)
+                else base_predict
             )
             options: dict[str, Any] = {
                 "temperature": self.config.temperature,
                 "num_ctx": self.config.num_ctx,
                 "num_predict": call_predict,
             }
-            if (use_milestone_think or use_stall_think) and call_think is True and self.config.rethink_thinking_level:
-                options["thinking_level"] = self.config.rethink_thinking_level
-            elif self.config.thinking_level:
-                options["thinking_level"] = self.config.thinking_level
+            if call_level:
+                options["thinking_level"] = call_level
             try:
                 res = self.client.chat(
                     model=self.config.model,
                     messages=messages,
-                    format_schema=schema,
+                    format_schema=call_schema,
                     options=options,
                     think=call_think,
                     keep_alive=self.config.keep_alive,
@@ -1923,28 +2042,39 @@ class OllamaCortex:
             self.stats.completion_tokens += res.completion_tokens
             self.stats.latencies_ms.append(res.latency_ms)
             last_raw = res.content
-            last_thinking = res.thinking
+            last_done_reason = res.done_reason
+            if res.thinking:
+                last_thinking = res.thinking
+                attempt_thinkings.append(res.thinking)
             last_lat_ms = res.latency_ms
             prompt_toks += res.prompt_tokens
             comp_toks += res.completion_tokens
 
             try:
-                parsed = parse_cortex_response(res.content, snapshot)
-                llm_meta = {
+                parsed = parse_cortex_response(res.content, snapshot, require_objective=req_objective)
+                llm_meta: dict[str, Any] = {
                     "model": self.config.model,
                     "attempts": attempt + 1,
                     "latency_ms": round(last_lat_ms, 1),
                     "prompt_tokens": prompt_toks,
                     "completion_tokens": comp_toks,
                     "has_image": bool(attach_img),
-                    "used_think": bool(call_think),
+                    "requested_think": bool(call_think),
+                    "used_think": bool(last_thinking),
                     "fallback": False,
                 }
+                if last_done_reason:
+                    llm_meta["done_reason"] = last_done_reason
+                if options.get("thinking_level"):
+                    llm_meta["thinking_level"] = str(options["thinking_level"])
+                if len(attempt_thinkings) > 1:
+                    llm_meta["attempt_thinkings"] = list(attempt_thinkings)
                 if use_milestone_rethink:
                     llm_meta["milestone_rethink"] = list(milestone_events)
                 dec = CortexDecision(
                     intent=parsed.intent,
                     notes=parsed.notes,
+                    objective=parsed.objective,
                     label=parsed.label,
                     reason=parsed.reason,
                     thinking=last_thinking,
@@ -1969,15 +2099,28 @@ class OllamaCortex:
                 self.stats.schema_errors += 1
                 last_err = str(exc)
                 if attempt + 1 < attempts:
-                    messages.append({"role": "assistant", "content": res.content or "{}"})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            f"VALIDATION ERROR: {last_err}\n"
-                            "Fix your action using ONLY legal passable doors/pickups/tiles from the prompt above "
-                            "and respond with a single valid JSON object."
-                        ),
-                    })
+                    truncated_empty = (
+                        not res.content.strip()
+                        and res.done_reason.lower() in ("length", "max_tokens")
+                    )
+                    if truncated_empty:
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Previous response ran out of tokens during reasoning before outputting JSON. "
+                                "Keep your reasoning brief and respond immediately with a single valid JSON object."
+                            ),
+                        })
+                    else:
+                        messages.append({"role": "assistant", "content": res.content or "{}"})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                f"VALIDATION ERROR: {last_err}\n"
+                                "Fix your action using ONLY legal passable doors/pickups/tiles from the prompt above "
+                                "and respond with a single valid JSON object."
+                            ),
+                        })
 
         self.stats.fallbacks += 1
         fb = _minimal_safe_fallback(snapshot, last_err or "unknown error")
@@ -1988,10 +2131,15 @@ class OllamaCortex:
             "prompt_tokens": prompt_toks,
             "completion_tokens": comp_toks,
             "has_image": bool(attach_img),
-            "used_think": bool(base_think),
+            "requested_think": bool(base_think),
+            "used_think": bool(last_thinking),
             "fallback": True,
             "error": last_err[:200],
         }
+        if last_done_reason:
+            llm_meta["done_reason"] = last_done_reason
+        if attempt_thinkings:
+            llm_meta["attempt_thinkings"] = list(attempt_thinkings)
         if use_milestone_rethink:
             llm_meta["milestone_rethink"] = list(milestone_events)
         self.last_call_meta = llm_meta

@@ -26,8 +26,9 @@ from loz_harness.stepper import ZeldaSession
 
 
 class _MockTransport:
-    def __init__(self, responses: list[str]) -> None:
+    def __init__(self, responses: list[str], thinkings: list[str] | None = None) -> None:
         self._responses = list(responses)
+        self._thinkings = list(thinkings) if thinkings is not None else []
         self.calls: list[dict[str, Any]] = []
 
     def chat(
@@ -45,10 +46,12 @@ class _MockTransport:
             "model": model,
             "messages": [dict(m) for m in messages],
             "schema": format_schema,
+            "options": dict(options or {}),
             "think": think,
         })
         txt = self._responses.pop(0) if self._responses else '{"reason":"done","action":"combat"}'
-        return OllamaChatResult(content=txt, prompt_tokens=120, completion_tokens=18, latency_ms=12.5)
+        thk = self._thinkings.pop(0) if self._thinkings else ""
+        return OllamaChatResult(content=txt, thinking=thk, prompt_tokens=120, completion_tokens=18, latency_ms=12.5, done_reason="stop")
 
 
 def test_geometry_landmarks_on_live_overworld_screens() -> None:
@@ -332,10 +335,19 @@ def test_milestone_rethink_trigger_prompt_schema_and_thinking() -> None:
     # With rethink_on_milestone=True + rethink_use_think=True:
     # - Milestone turn sets think=True, requires `notes`, injects generic MILESTONE_RETHINK cue
     # - Normal turn keeps think=False, notes optional, no MILESTONE_RETHINK cue
-    mock = _MockTransport([
-        json.dumps({"reason": "leave island east", "action": "exit_edge", "dir": "E", "notes": "Triforce retrieved; return south to start (7,7)."}),
-        json.dumps({"reason": "cross bridge west", "action": "exit_edge", "dir": "W"}),
-    ])
+    mock = _MockTransport(
+        [
+            json.dumps({
+                "reason": "leave island east",
+                "objective": "Return to START (7,7) - done when at (7,7)",
+                "notes": "Triforce retrieved; return south to start (7,7).",
+                "action": "exit_edge",
+                "dir": "E",
+            }),
+            json.dumps({"reason": "cross bridge west", "action": "exit_edge", "dir": "W"}),
+        ],
+        thinkings=["Triforce claimed; switch macro goal to returning south to (7,7).", ""],
+    )
     cfg = OllamaConfig(
         model="gemma4:26b",
         think=False,
@@ -349,27 +361,42 @@ def test_milestone_rethink_trigger_prompt_schema_and_thinking() -> None:
     dec_norm = cortex.plan(snap_norm, WakeTrigger.ROOM_ENTERED)
 
     assert dec_tri.intent.mode == IntentMode.EXIT_EDGE and dec_tri.intent.direction == "E"
+    assert dec_tri.objective == "Return to START (7,7) - done when at (7,7)"
     assert dec_norm.intent.mode == IntentMode.EXIT_EDGE and dec_norm.intent.direction == "W"
     assert cortex.stats.milestone_rethinks == 1
     assert dec_tri.llm is not None and "triforce_warp" in dec_tri.llm["milestone_rethink"]
+    assert dec_tri.llm["requested_think"] is True
     assert dec_tri.llm["used_think"] is True
     assert dec_norm.llm is not None and "milestone_rethink" not in dec_norm.llm
+    assert dec_norm.llm["requested_think"] is False
     assert dec_norm.llm["used_think"] is False
 
     # Inspect call 0 (milestone) vs call 1 (normal) sent to transport
     call_tri, call_norm = mock.calls[0], mock.calls[1]
     assert call_tri["think"] is True
     assert "MILESTONE_RETHINK" in call_tri["messages"][-1]["content"]
+    assert "OBJECTIVE:" in call_tri["messages"][-1]["content"]
     assert "0x77" not in call_tri["messages"][-1]["content"]  # strictly game-agnostic, no Zelda hex rails
-    assert all("notes" in v["required"] for v in call_tri["schema"]["oneOf"])
+    assert all("notes" in v["required"] and "objective" in v["required"] for v in call_tri["schema"]["oneOf"])
+    # On MILESTONE_RETHINK, objective & notes precede action in schema property order
+    for v in call_tri["schema"]["oneOf"]:
+        keys = list(v["properties"].keys())
+        assert keys.index("objective") < keys.index("action")
+        assert keys.index("notes") < keys.index("action")
 
     assert call_norm["think"] is False
     assert "MILESTONE_RETHINK" not in call_norm["messages"][-1]["content"]
-    assert all("notes" not in v["required"] for v in call_norm["schema"]["oneOf"])
+    assert all("notes" not in v["required"] and "objective" not in v["properties"] for v in call_norm["schema"]["oneOf"])
 
-    # With rethink_use_think=False: still injects MILESTONE_RETHINK & requires notes, but keeps think=False
+    # With rethink_use_think=False: still injects MILESTONE_RETHINK & requires objective/notes, but keeps think=False
     mock_nothink = _MockTransport([
-        json.dumps({"reason": "leave island east", "action": "exit_edge", "dir": "E", "notes": "return to start"}),
+        json.dumps({
+            "reason": "leave island east",
+            "objective": "Return to START - done when at (7,7)",
+            "notes": "return to start",
+            "action": "exit_edge",
+            "dir": "E",
+        }),
     ])
     cortex_nt = OllamaCortex(
         OllamaConfig(model="gemma4:26b", think=False, rethink_on_milestone=True, rethink_use_think=False),
@@ -556,7 +583,7 @@ def test_deepseek_openai_compat_client_and_qwen4_preset(tmp_path: Any) -> None:
 
     resps = [
         '{"reason":"ok","action":"exit_edge","dir":"W","notes":"plan"}',
-        '{"reason":"ok","action":"exit_edge","dir":"E","notes":"plan"}',
+        '{"reason":"ok","objective":"Return to START - done when at (7,7)","notes":"plan","action":"exit_edge","dir":"E"}',
     ]
 
     class _CapTransport:
@@ -662,3 +689,251 @@ def test_fair_environment_grounding_bridges_cave_contents_and_bearings() -> None
 
     p_dg = build_user_prompt(cases["08_dungeon_unlock_north_not_exit_south"].snapshot, WakeTrigger.EPISODE_START, context_mode="structured")
     assert "TRIFORCE(6,3) is 3E, 4N" in p_dg
+
+
+def test_thinking_stream_persisted_in_decision_log_and_mistral_preset() -> None:
+    """TwoLayerPolicy persists full thinking stream into decision_log; mistral-5-nano & OllamaClient fallbacks work."""
+    from loz_agent.cortex import TwoLayerPolicy
+    from loz_agent.llm_cortex import OllamaClient, OllamaError
+    from loz_agent.model import ControlNet, ModelConfig
+
+    # 1. Preset check for mistral-5-nano
+    mcfg, mdev = resolve_ollama_config("mistral-5-nano")
+    assert mcfg.backend == "ollama"
+    assert mcfg.model == "mistral-5-nano:latest"
+    assert mcfg.supports_vision is False
+    assert mcfg.think is True
+    assert mcfg.thinking_level == "low"
+    assert mcfg.rethink_thinking_level == "high"
+    assert mcfg.use_format_schema is False
+    assert mcfg.can_disable_think is False
+    assert mcfg.think_num_predict >= 4096
+    assert mdev == "cpu"
+
+    # 2. OllamaClient caches bool-only (gemma4) and no-false (mistral-5-nano) think fallbacks
+    oc = OllamaClient("http://localhost:11434")
+    seen_think: list[Any] = []
+
+    def _fake_gemma(path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float = 30.0) -> dict[str, Any]:
+        t_val = (payload or {}).get("think")
+        seen_think.append(t_val)
+        if isinstance(t_val, str):
+            raise OllamaError("Ollama HTTP 400: invalid think value")
+        return {"message": {"content": '{"reason":"ok","action":"combat"}', "thinking": "gemma thought"}}
+
+    oc._request_json = _fake_gemma  # type: ignore[method-assign]
+    oc.chat(model="gemma4:26b", messages=[{"role": "user", "content": "a"}], options={"thinking_level": "low"}, think=True)
+    oc.chat(model="gemma4:26b", messages=[{"role": "user", "content": "b"}], options={"thinking_level": "low"}, think=True)
+    # First call tried "low" -> fell back to True; second call went straight to True (cached!)
+    assert seen_think == ["low", True, True]
+
+    seen_m: list[Any] = []
+
+    def _fake_mistral(path: str, payload: Mapping[str, Any] | None = None, *, timeout_s: float = 30.0) -> dict[str, Any]:
+        t_val = (payload or {}).get("think")
+        seen_m.append(t_val)
+        if t_val is False:
+            raise OllamaError("Ollama HTTP 400: think cannot be false")
+        return {"message": {"content": '{"reason":"ok","action":"combat"}', "thinking": "mistral thought"}}
+
+    oc._request_json = _fake_mistral  # type: ignore[method-assign]
+    oc.chat(model="mistral-5-nano:latest", messages=[{"role": "user", "content": "a"}], think=False)
+    oc.chat(model="mistral-5-nano:latest", messages=[{"role": "user", "content": "b"}], think=False)
+    assert seen_m == [False, "low", "low"]
+
+    # 3. TwoLayerPolicy persists thinking & thinking_chars into decision_log (written to cortex_decisions.jsonl)
+    class _ThinkMock:
+        def chat(self, **kw: Any) -> OllamaChatResult:
+            return OllamaChatResult(
+                content='{"reason":"enter cave","action":"enter_cave"}',
+                thinking="Step 1: sword_tier is 0. Step 2: cave mouth visible on start screen.",
+                prompt_tokens=100,
+                completion_tokens=40,
+                latency_ms=15.0,
+            )
+
+    sess = ZeldaSession(seed=0)
+    out0 = sess.reset(power_on=True, seed=0)
+    cx = OllamaCortex(OllamaConfig(model="qwen4:35b-a3b", think=True, thinking_level="low"), client=_ThinkMock())
+    pol = TwoLayerPolicy(ControlNet(ModelConfig()), cx, device="cpu")
+    pol.reset(seed=0)
+    pol.act(out0.obs, session=sess, frame=0, decision_idx=0)
+    assert len(pol.decision_log) == 1
+    row = pol.decision_log[0]
+    assert row["thinking"] == "Step 1: sword_tier is 0. Step 2: cave mouth visible on start screen."
+    assert row["thinking_chars"] == len(row["thinking"])
+
+
+def test_mistral_no_schema_honest_used_think_and_truncation_retry_budget() -> None:
+    """Verify honest used_think, format_schema=None for mistral-5-nano, and full retry budget on length truncation."""
+    cases = {c.name: c for c in build_offline_cases()}
+    snap_tri = cases["10_post_triforce_return_east"].snapshot
+
+    # 1. Honest used_think: requested_think=True but empty thinking -> used_think MUST be False
+    mock_empty_thk = _MockTransport(
+        ['{"reason":"go east","action":"exit_edge","dir":"E","notes":"head home"}'],
+        thinkings=[""],
+    )
+    cx_honest = OllamaCortex(
+        OllamaConfig(model="gemma4:26b", think=True, prompt_preset="guided"),
+        client=mock_empty_thk,
+    )
+    dec_h = cx_honest.plan(snap_tri, WakeTrigger.ROOM_ENTERED)
+    assert dec_h.llm is not None
+    assert dec_h.llm["requested_think"] is True
+    assert dec_h.llm["used_think"] is False
+    assert dec_h.llm["done_reason"] == "stop"
+
+    # 2. Mistral-5-nano: format_schema=None, can_disable_think=False, truncation retry keeps 4096 budget & downgrades high->low
+    captured: list[dict[str, Any]] = []
+    scripted = [
+        OllamaChatResult(content="", thinking="very long high reasoning that hit cap...", done_reason="length", latency_ms=50.0),
+        OllamaChatResult(
+            content='{"reason":"leave island east","objective":"Return to START (7,7) - done when at (7,7)","notes":"return to (7,7)","action":"exit_edge","dir":"E"}',
+            thinking="concise low reasoning",
+            done_reason="stop",
+            latency_ms=20.0,
+        ),
+    ]
+
+    class _CapRetry:
+        def chat(self, **kw: Any) -> OllamaChatResult:
+            captured.append({
+                "schema": kw.get("format_schema"),
+                "think": kw.get("think"),
+                "options": dict(kw.get("options") or {}),
+                "last_user": kw["messages"][-1]["content"],
+            })
+            return scripted.pop(0)
+
+    mcfg, _ = resolve_ollama_config(
+        "mistral-5-nano",
+        overrides={"rethink_on_milestone": True, "prompt_preset": "guided"},
+    )
+    cx_m = OllamaCortex(mcfg, client=_CapRetry())
+    dec_m = cx_m.plan(snap_tri, WakeTrigger.ROOM_ENTERED)
+    assert dec_m.intent.mode == IntentMode.EXIT_EDGE and dec_m.intent.direction == "E"
+    assert len(captured) == 2
+    # Both attempts omit Ollama format schema
+    assert captured[0]["schema"] is None and captured[1]["schema"] is None
+    # Attempt 1: high rethink at 4096; Attempt 2: downgraded to low (NOT False!) and STILL 4096 (NOT 512!)
+    assert captured[0]["think"] is True and captured[0]["options"]["thinking_level"] == "high"
+    assert captured[0]["options"]["num_predict"] == 4096
+    assert captured[1]["think"] is True and captured[1]["options"]["thinking_level"] == "low"
+    assert captured[1]["options"]["num_predict"] == 4096
+    assert "ran out of tokens" in captured[1]["last_user"]
+    assert dec_m.llm is not None
+    assert dec_m.llm["used_think"] is True
+    assert dec_m.llm["done_reason"] == "stop"
+    assert len(dec_m.llm["attempt_thinkings"]) == 2
+
+    # 3. System prompt audit invariants (all 6 fixes)
+    p = build_system_prompt("guided")
+    assert "stairs_unreachable" not in p
+    assert 'BLOCKED by blocks' in p
+    assert "NEVER duplicate coords" not in p
+    assert "Each call starts fresh" in p
+    assert "bridge_<dir>` = a bridge at THIS screen's `<dir>` border" in p
+    assert "every passable exit has already stalled" in p
+    assert "blocked/low HP" not in p
+    for trig in WakeTrigger:
+        assert f"`{trig.value}`" in p
+
+
+def test_state_prompt_sanitizes_unowned_equipped_b_and_decimal_world_map_cols() -> None:
+    """STATE_JSON hides unowned equipped_b (e.g. NES default boomerang); WORLD_MAP uses decimal cols >= 10."""
+    from dataclasses import replace
+
+    from loz_agent.hippocampus import RoomMemory, render_world_ascii
+
+    # 1. Unowned equipped_b="boomerang" -> prompt shows "none", while snapshot.player stays intact
+    base_snap = build_offline_cases()[0].snapshot
+    p_unowned = dict(base_snap.player)
+    p_unowned["equipped_b"] = "boomerang"
+    p_unowned["boomerang_tier"] = 0
+    snap_unowned = replace(base_snap, player=p_unowned)
+    prompt_unowned = build_user_prompt(snap_unowned, WakeTrigger.EPISODE_START)
+    assert '"equipped_b":"none"' in prompt_unowned
+    assert snap_unowned.player["equipped_b"] == "boomerang"
+
+    p_owned = dict(p_unowned)
+    p_owned["boomerang_tier"] = 1
+    snap_owned = replace(base_snap, player=p_owned)
+    prompt_owned = build_user_prompt(snap_owned, WakeTrigger.EPISODE_START)
+    assert '"equipped_b":"boomerang"' in prompt_owned
+
+    # 2. WORLD_MAP renders decimal cols 8..12 without hex a/b/c, keeping symbols aligned under headers
+    rooms: dict[Any, RoomMemory] = {}
+    for c in range(8, 13):
+        rm = RoomMemory(
+            loc=("overworld", c, 7, "main"),
+            state="visited",
+            cleared_all_enemies=True,
+            cave_xy=(120.0, 96.0) if c == 12 else None,
+            cave_visited=(c == 12),
+        )
+        if c < 12:
+            rm.doors["E"] = {"present": True, "open": True}
+        if c > 8:
+            rm.doors["W"] = {"present": True, "open": True}
+        rooms[rm.loc] = rm
+    ascii_map = render_world_ascii(rooms, ("overworld", 8, 7, "main"))
+    map_lines = ascii_map.splitlines()
+    assert map_lines[0] == "[overworld] col=8..12 row=7..7"
+    assert "col(hex)" not in ascii_map
+    assert map_lines[1] == "    8  9  10 11 12"
+    assert map_lines[2] == " 7: @--.--.--.--c"
+    # Verify exact column alignment of '@' under '8' and 'c' (visited cave) under '12'
+    assert map_lines[1].index("8") == map_lines[2].index("@")
+    assert map_lines[1].index("12") == map_lines[2].index("c")
+
+
+def test_editable_objective_lifecycle_lock_and_fallback_carryover() -> None:
+    """Verify episode_start triggers rethink, OBJECTIVE locks on routine turns, and fallback carries milestone over."""
+    from loz_agent.cortex_bench import _make_obs
+
+    hip = Hippocampus()
+    tr0 = hip.observe(_make_obs(is_ow=1, col=7, row=7, sword_tier=0, doors={"N": (True, True, False, False)}))
+    assert tr0 == WakeTrigger.EPISODE_START
+    snap0 = hip.snapshot()
+    assert "episode_start" in snap0.milestone_events
+    assert snap0.objective == ""
+
+    # Fallback preserves pending milestone once so rethink isn't lost
+    hip.record_plan(
+        Intent.exit_edge("N"),
+        tr0,
+        objective="",
+        allow_objective_update=True,
+        preserve_milestones=True,
+    )
+    assert "episode_start" in hip.snapshot().milestone_events
+
+    # Successful rethink writes OBJECTIVE and clears pending milestone
+    hip.record_plan(
+        Intent.exit_edge("N"),
+        tr0,
+        objective="Claim the Sword - done when sword_tier >= 1",
+        notes="Enter cave at (7,7) first.",
+        allow_objective_update=True,
+        preserve_milestones=False,
+    )
+    snap1 = hip.snapshot()
+    assert snap1.milestone_events == ()
+    assert snap1.objective == "Claim the Sword - done when sword_tier >= 1"
+
+    # Routine turn cannot overwrite OBJECTIVE (even if schema-free model emits one)
+    hip.record_plan(
+        Intent.exit_edge("N"),
+        WakeTrigger.ROOM_ENTERED,
+        objective="Drifted routine objective",
+        allow_objective_update=False,
+    )
+    assert hip.snapshot().objective == "Claim the Sword - done when sword_tier >= 1"
+
+    # Prompt places OBJECTIVE and NOTES at top and removes duplicate from STATE_JSON
+    up = build_user_prompt(hip.snapshot(), WakeTrigger.ROOM_ENTERED)
+    assert up.startswith("OBJECTIVE: Claim the Sword - done when sword_tier >= 1\nNOTES: Enter cave at (7,7) first.")
+    state_obj = json.loads(up.split("STATE_JSON:\n", 1)[1])
+    assert "objective" not in state_obj
+    assert "notes" not in state_obj

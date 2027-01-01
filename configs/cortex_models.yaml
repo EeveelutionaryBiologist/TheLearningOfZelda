@@ -13,6 +13,8 @@ defaults:
   rethink_on_milestone: false
   rethink_use_think: true
   think_num_predict: 1536
+  use_format_schema: true
+  can_disable_think: true
   timeout_s: 120.0          # generous budget for 26B-27B cold model load
   max_retries: 1
   include_room_map: true
@@ -40,8 +42,9 @@ models:
     think_on_stall: false
     num_ctx: 8192
     num_predict: 256
+    think_num_predict: 3072
     timeout_s: 120.0
-    notes: "MoE 26B total / 4B active Q4_K_M (~18 GB VRAM, fast decode, native vision)"
+    notes: "MoE 26B total / 4B active Q4_K_M (~18 GB VRAM, fast decode, native vision; bool think only)"
 
   qwen-27b:
     ollama_model: "qwen3.8:27b"
@@ -84,6 +87,23 @@ models:
     think_num_predict: 3072
     timeout_s: 180.0
     notes: "Local Qwen4 MoE (35B-A3B / 56B Q4_K_M, 36 GB; fast 3B active, native thinking & vision)"
+
+  mistral-5-nano:
+    ollama_model: "mistral-5-nano:latest"
+    supports_vision: false
+    ollama_tag_patterns:
+      - "mistral-5-nano*"
+    think: true
+    thinking_level: "low"
+    rethink_thinking_level: "high"
+    think_on_stall: false
+    use_format_schema: false  # Ollama nemochonk parser suppresses thinking whenever `format` is set
+    can_disable_think: false  # nemochonk only supports low/true/high/max (rejects false)
+    num_ctx: 8192
+    num_predict: 1024
+    think_num_predict: 4096
+    timeout_s: 240.0
+    notes: "Local Mistral 5 Nano MoE (95B-A7B Q4_K_M, 53 GB; text-only, format=None so thinking works, levels low/true/high/max)"
 
   deepseek-flash:
     backend: "deepseek"

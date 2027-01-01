@@ -372,6 +372,7 @@ class HippocampusSnapshot:
     room_grid: tuple[tuple[int, ...], ...] = ()
     macro_summary: dict[str, Any] = field(default_factory=dict)
     milestone_events: tuple[str, ...] = ()
+    objective: str = ""
     screen_rgb: np.ndarray | None = None
 
     def to_json_dict(
@@ -429,6 +430,8 @@ class HippocampusSnapshot:
                 if k[0] == layer
             }
         if include_notes:
+            if self.objective:
+                out["objective"] = self.objective
             out["notes"] = self.notes
         if include_room_map:
             out["room_ascii"] = self.room_ascii
@@ -824,8 +827,12 @@ def render_world_ascii(
     rows = [r for _, r in layer_nodes]
     c_min, c_max = min(cols), max(cols)
     r_min, r_max = min(rows), max(rows)
-    hdr = "    " + " ".join(f"{c:x}" for c in range(c_min, c_max + 1))
-    lines: list[str] = [f"[{layer}] col(hex)={c_min:x}..{c_max:x} row={r_min}..{r_max}", hdr]
+    wide = c_max >= 10
+    if wide:
+        hdr = "    " + "".join(f"{c:<3d}" for c in range(c_min, c_max + 1)).rstrip()
+    else:
+        hdr = "    " + " ".join(f"{c:d}" for c in range(c_min, c_max + 1))
+    lines: list[str] = [f"[{layer}] col={c_min}..{c_max} row={r_min}..{r_max}", hdr]
     for r in range(r_min, r_max + 1):
         node_parts: list[str] = []
         for c in range(c_min, c_max + 1):
@@ -836,7 +843,11 @@ def render_world_ascii(
                 node_parts.append(_room_symbol(rm, (layer, c, r, "main") == current_loc))
             if c < c_max:
                 nb_e = layer_nodes.get((c + 1, r))
-                node_parts.append(_edge_symbol(rm, "E", nb_e, "W"))
+                e_sym = _edge_symbol(rm, "E", nb_e, "W")
+                if wide:
+                    node_parts.append("--" if e_sym == "-" else f"{e_sym} ")
+                else:
+                    node_parts.append(e_sym)
         lines.append(f"{r:2d}: " + "".join(node_parts).rstrip())
         if r < r_max:
             vert_parts: list[str] = []
@@ -845,7 +856,7 @@ def render_world_ascii(
                 nb_s = layer_nodes.get((c, r + 1))
                 vert_parts.append(_edge_symbol(rm, "S", nb_s, "N"))
                 if c < c_max:
-                    vert_parts.append(" ")
+                    vert_parts.append("  " if wide else " ")
             v_line = "".join(vert_parts).rstrip()
             if v_line:
                 lines.append("    " + v_line)
@@ -961,6 +972,7 @@ class Hippocampus:
         clear_settle_decisions: int = 6,
         max_history: int = 12,
         max_notes_chars: int = 512,
+        max_objective_chars: int = 200,
     ) -> None:
         self.decisions_per_sec = float(decisions_per_sec)
         self.damage_spike_half_hearts = int(damage_spike_half_hearts)
@@ -970,6 +982,7 @@ class Hippocampus:
         self.clear_settle_decisions = max(0, int(clear_settle_decisions))
         self.max_history = int(max_history)
         self.max_notes_chars = int(max_notes_chars)
+        self.max_objective_chars = int(max_objective_chars)
         self.reset()
 
     def reset(self) -> None:
@@ -990,6 +1003,7 @@ class Hippocampus:
         self.triforce_coord: tuple[int, int] | None = None
         self.active_intent: Intent | None = None
         self.recent_history: deque[DecisionRecord] = deque(maxlen=self.max_history)
+        self.objective: str = ""
         self.notes: str = ""
 
         # Step-to-step delta tracking
@@ -1018,6 +1032,7 @@ class Hippocampus:
         self._plan_hp_half: int = 6
         self._plan_inv: dict[str, int] = {}
         self._pending_milestone_events: list[str] = []
+        self._milestone_carryover_used: bool = False
         self.last_closed_record: DecisionRecord | None = None
 
     _MAJOR_PROGRESSION_ITEMS: frozenset[str] = frozenset({
@@ -1461,6 +1476,7 @@ class Hippocampus:
             self._prev_enemies_total = enemies_total
             self._seen_enemies_this_visit = enemies_total > 0
             self._prev_pickup_sig = self._pickup_sig(self.current_pickups)
+            self._record_milestone_event("episode_start")
             self._emit_memory("episode_start", f"Start at {new_loc}")
             return WakeTrigger.EPISODE_START
 
@@ -1872,6 +1888,9 @@ class Hippocampus:
         trigger: WakeTrigger,
         notes: str = "",
         *,
+        objective: str = "",
+        allow_objective_update: bool = False,
+        preserve_milestones: bool = False,
         label: str = "",
     ) -> None:
         """Record a Cortex decision and reset per-intent progress trackers."""
@@ -1881,7 +1900,11 @@ class Hippocampus:
         self._plan_clock_s = self.clock_s
         self._plan_hp_half = int(self.player.get("hp_half", 6))
         self._plan_inv = self._current_inv_state()
-        self._pending_milestone_events.clear()
+        if preserve_milestones and self._pending_milestone_events and not self._milestone_carryover_used:
+            self._milestone_carryover_used = True
+        else:
+            self._pending_milestone_events.clear()
+            self._milestone_carryover_used = False
         px = float(self.player.get("x", 128.0))
         py = float(self.player.get("y", 148.0))
         self._best_dist = math.hypot(intent.tx - px, intent.ty - py)
@@ -1898,6 +1921,12 @@ class Hippocampus:
             if rm.blocks:
                 best = min(rm.blocks, key=lambda b: math.hypot(b[2] - intent.tx, b[3] - intent.ty))
                 rm.pushed_blocks.add((best[0], best[1], intent.direction))
+
+        if objective and (allow_objective_update or not self.objective):
+            trimmed_obj = " ".join(str(objective).strip().split())
+            if len(trimmed_obj) > self.max_objective_chars:
+                trimmed_obj = trimmed_obj[: self.max_objective_chars]
+            self.objective = trimmed_obj
 
         if notes:
             trimmed = str(notes).strip()
@@ -1959,5 +1988,6 @@ class Hippocampus:
             room_grid=grid_tuple,
             macro_summary=build_macro_summary(self.rooms, self.current_loc, self.ledger),
             milestone_events=tuple(self._pending_milestone_events),
+            objective=self.objective,
             screen_rgb=screen_rgb,
         )

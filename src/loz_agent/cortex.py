@@ -64,6 +64,7 @@ class CortexDecision:
 
     intent: Intent
     notes: str = ""
+    objective: str = ""
     label: str = ""
     reason: str = ""
     thinking: str = ""
@@ -995,7 +996,17 @@ class TwoLayerPolicy:
             snap = self.hippocampus.snapshot(screen_rgb=screen_rgb)
             dec = self.cortex.plan(snap, trigger)
             prev_mode = self.intent.mode
-            self.hippocampus.record_plan(dec.intent, trigger, notes=dec.notes, label=dec.label)
+            had_milestones = bool(snap.milestone_events)
+            was_fallback = bool(dec.llm and dec.llm.get("fallback"))
+            self.hippocampus.record_plan(
+                dec.intent,
+                trigger,
+                notes=dec.notes,
+                objective=dec.objective,
+                allow_objective_update=had_milestones,
+                preserve_milestones=(had_milestones and was_fallback),
+                label=dec.label,
+            )
             self.intent = dec.intent
             if self.reset_hidden_on_intent_change and dec.intent.mode != prev_mode:
                 self._hidden = self.cerebellum.initial_hidden(1, device=self.device)
@@ -1018,9 +1029,15 @@ class TwoLayerPolicy:
                 "intent": dec.intent.to_dict(),
                 "label": dec.label,
                 "reason": dec.reason,
+                "objective": self.hippocampus.objective,
                 "notes": dec.notes,
                 "outcome": "active",
             }
+            if dec.objective:
+                log_row["objective_written"] = dec.objective
+            if dec.thinking:
+                log_row["thinking"] = dec.thinking
+                log_row["thinking_chars"] = len(dec.thinking)
             if dec.llm:
                 log_row["llm"] = dict(dec.llm)
             self.decision_log.append(log_row)
