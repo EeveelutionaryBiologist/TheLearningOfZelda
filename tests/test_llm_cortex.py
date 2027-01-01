@@ -599,3 +599,66 @@ def test_deepseek_openai_compat_client_and_qwen4_preset(tmp_path: Any) -> None:
     assert oc_sent[0]["think"] == "low"
     assert "thinking_level" not in oc_sent[0].get("options", {})
     assert ores.thinking == "short thought"
+
+
+def test_fair_environment_grounding_bridges_cave_contents_and_bearings() -> None:
+    """Verify lake_bridge vs river_bridge, observed cave contents memory, and fair relative bearings."""
+    from loz_harness.constants import ADDR_MODE, MODE_CAVE, MOVE_N, MOVE_W, WEAPON_NONE
+
+    sess = ZeldaSession(seed=0)
+    hip = Hippocampus()
+
+    # 1. Pure-geometry bridge distinction: 0_65 (5,6) is river_bridge; 0_38 (8,3) is lake_bridge; 0_37 (7,3) is island_bridge
+    out_65 = sess.reset(state="0_65e_0", seed=0)
+    hip.reset()
+    hip.observe(out_65.obs)
+    snap_65 = hip.snapshot()
+    assert "river_bridge" in snap_65.current_room_mem.landmarks
+    assert "lake_bridge" not in snap_65.current_room_mem.landmarks
+    p_65 = build_user_prompt(snap_65, WakeTrigger.ROOM_ENTERED)
+    assert "[RIVER_BRIDGE]" in p_65
+
+    out_38 = sess.reset(state="0_38s_0", seed=0)
+    hip.reset()
+    hip.observe(out_38.obs)
+    snap_38 = hip.snapshot()
+    assert "lake_bridge" in snap_38.current_room_mem.landmarks
+    assert "river_bridge" not in snap_38.current_room_mem.landmarks
+    p_38 = build_user_prompt(snap_38, WakeTrigger.ROOM_ENTERED)
+    assert "[LAKE_BRIDGE]" in p_38
+
+    out_37 = sess.reset(state="0_37e_0", seed=0)
+    hip.reset()
+    hip.observe(out_37.obs)
+    snap_37 = hip.snapshot()
+    assert "island_bridge" in snap_37.current_room_mem.landmarks
+    p_37 = build_user_prompt(snap_37, WakeTrigger.ROOM_ENTERED)
+    assert "[ISLAND_BRIDGE]" in p_37
+
+    # 2. Observed cave contents memory on live (6,6) shop cave (0_66e_0)
+    out_66 = sess.reset(state="0_66e_0", seed=0)
+    hip.reset()
+    hip.observe(out_66.obs)
+    for _ in range(90):
+        ram = sess.game.ram()
+        lx = int(ram[0x70])
+        mv = MOVE_W if lx > 114 else MOVE_N
+        out_step = sess.step_15hz(mv, WEAPON_NONE)
+        hip.observe(out_step.obs)
+        if int(sess.game.ram()[ADDR_MODE]) == MODE_CAVE:
+            break
+    parent_66 = hip.rooms[("overworld", 6, 6, "main")]
+    assert parent_66.cave_visited is True
+    assert parent_66.cave_kind == "shop"
+    assert any("blue_candle:60r" in item for item in parent_66.cave_contents)
+
+    # 3. Fair relative bearings on structured prompts (and omitted on minimal)
+    cases = {c.name: c for c in build_offline_cases()}
+    p_tri = build_user_prompt(cases["10_post_triforce_return_east"].snapshot, WakeTrigger.ROOM_ENTERED, context_mode="structured")
+    assert "BEARINGS (from here):" in p_tri
+    assert "START(7,7) is 4S" in p_tri
+    p_tri_min = build_user_prompt(cases["10_post_triforce_return_east"].snapshot, WakeTrigger.ROOM_ENTERED, context_mode="minimal")
+    assert "BEARINGS (from here):" not in p_tri_min
+
+    p_dg = build_user_prompt(cases["08_dungeon_unlock_north_not_exit_south"].snapshot, WakeTrigger.EPISODE_START, context_mode="structured")
+    assert "TRIFORCE(6,3) is 3E, 4N" in p_dg

@@ -243,7 +243,8 @@ class RoomMemory:
     cave_xy: tuple[float, float] | None = None
     cave_target: LocationKey | None = None
     cave_visited: bool = False
-    cave_kind: str = "unknown"  # "unknown" | "cave" | "dungeon" | "cellar"
+    cave_kind: str = "unknown"  # "unknown" | "cave" | "shop" | "item_cave" | "empty_cave" | "dungeon" | "cellar"
+    cave_contents: tuple[str, ...] = ()
     # Pure-geometry topological landmarks derived solely from fair 22x32 grid
     landmarks: tuple[str, ...] = ()
     # Candidate interior 2x2 TILE_BLOCK metatiles: (r0, c0, cx_px, cy_px)
@@ -293,6 +294,8 @@ class RoomMemory:
             out["cave_xy"] = [round(self.cave_xy[0], 1), round(self.cave_xy[1], 1)]
             out["cave_visited"] = self.cave_visited
             out["cave_kind"] = self.cave_kind
+            if self.cave_contents:
+                out["cave_contents"] = list(self.cave_contents)
         if self.has_triforce_icon:
             out["triforce_icon"] = True
         if self.has_shutter:
@@ -667,13 +670,22 @@ def extract_geometry_landmarks(
 
     # Pure-geometry island: Overworld screen bounded by water on opposite sides (or >=3 sides)
     # with a bridge/narrow entry or single passable border
+    has_bridge = any(t.startswith("bridge_") for t in tags)
     if is_overworld:
         opposite_water = (w_w >= 16 and w_e >= 16) or (n_spans and s_spans)
         three_side_water = sum(1 for cond in (n_spans, s_spans, w_w >= 12, w_e >= 12) if cond) >= 3
-        has_bridge = any(t.startswith("bridge_") for t in tags)
         present_exits = sum(1 for info in doors.values() if info.get("present"))
         if (opposite_water or three_side_water) and (has_bridge or present_exits <= 1):
             tags.append("island")
+
+    # Distinguish large-lake/island bridges from narrow stream/river bridges purely via fair water_frac
+    if is_overworld and has_bridge:
+        if "water_lake" in tags:
+            tags.append("lake_bridge")
+        elif "island" in tags:
+            tags.append("island_bridge")
+        else:
+            tags.append("river_bridge")
 
     if cave_xy is not None:
         tags.append("cave_mouth" if is_overworld else "stairs")
@@ -889,10 +901,13 @@ def build_macro_summary(
         if rm.state != "seen":
             notable = [
                 t for t in rm.landmarks
-                if t.startswith(("bridge_", "island", "water_lake", "cave_mouth", "stairs"))
+                if t.startswith(("bridge_", "lake_bridge", "island_bridge", "river_bridge", "island", "water_lake", "cave_mouth", "stairs"))
             ]
-            if rm.cave_kind in ("cave", "dungeon", "cellar"):
-                notable.append(f"{rm.cave_kind}{'_visited' if rm.cave_visited else ''}")
+            if rm.cave_kind in ("cave", "shop", "item_cave", "empty_cave", "dungeon", "cellar"):
+                if rm.cave_contents:
+                    notable.append(f"{rm.cave_kind}({','.join(rm.cave_contents[:3])})")
+                else:
+                    notable.append(f"{rm.cave_kind}{'_visited' if rm.cave_visited else ''}")
             if ledger.start_loc is not None and k == ledger.start_loc:
                 notable.append("START")
             if rm.has_triforce_icon:
@@ -1728,6 +1743,23 @@ class Hippocampus:
                 rm.cleared_all_enemies = False
 
         rm.pickups_seen = list(self.current_pickups)
+        # Record fair observed contents of an Overworld cave on its parent main screen
+        if is_ow and in_cave:
+            parent_loc: LocationKey = (self.current_loc[0], self.current_loc[1], self.current_loc[2], "main")
+            parent_rm = self._ensure_room(parent_loc)
+            parent_rm.cave_visited = True
+            if self.current_pickups:
+                entries = [
+                    f"{p['name']}:{int(p['price'])}r" if int(p.get("price", 0) or 0) > 0 else str(p["name"])
+                    for p in self.current_pickups
+                ]
+                merged = tuple(dict.fromkeys((*parent_rm.cave_contents, *entries)))
+                parent_rm.cave_contents = merged
+                if parent_rm.cave_kind != "dungeon":
+                    has_priced = any(int(p.get("price", 0) or 0) > 0 for p in self.current_pickups)
+                    parent_rm.cave_kind = "shop" if has_priced else "item_cave"
+            elif parent_rm.cave_kind in ("unknown", "cave") and not parent_rm.cave_contents:
+                parent_rm.cave_kind = "empty_cave"
         self._prev_shutter_count = sum(1 for info in doors.values() if info["present"] and info["shutter"])
         self._prev_stairs_unreachable = rm.stairs_unreachable
         self._prev_block_set = {(r0, c0) for r0, c0, _, _ in self.current_blocks}

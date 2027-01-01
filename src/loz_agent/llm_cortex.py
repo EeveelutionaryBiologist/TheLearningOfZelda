@@ -1183,8 +1183,11 @@ def _summarize_doors(snapshot: HippocampusSnapshot, *, include_landmarks: bool =
                 lm = ""
                 if include_landmarks and nb_rm.landmarks:
                     lm = f" landmarks={list(nb_rm.landmarks)}"
+                cave_tag = ""
+                if include_landmarks and nb_rm.cave_visited and nb_rm.cave_kind not in ("unknown", "cave"):
+                    cave_tag = f" [cave={nb_rm.cave_kind}]"
                 tri = " [TRIFORCE_ICON]" if nb_rm.has_triforce_icon else ""
-                nb_desc = f" -> ({nb_loc[1]},{nb_loc[2]}) {st}{tri}{lm}"
+                nb_desc = f" -> ({nb_loc[1]},{nb_loc[2]}) {st}{tri}{cave_tag}{lm}"
         elif snapshot.in_cave and d == "S":
             nb_desc = f" -> exit cave to ({snapshot.current_loc[1]},{snapshot.current_loc[2]})"
 
@@ -1207,7 +1210,15 @@ def _summarize_doors(snapshot: HippocampusSnapshot, *, include_landmarks: bool =
             )
             if is_bridge_dir:
                 nb_visited = nb_loc is not None and snapshot.rooms.get(nb_loc) is not None and snapshot.rooms[nb_loc].state != "seen"
-                bridge_tag = " [BRIDGE back to visited]" if nb_visited else " [BRIDGE]"
+                if "lake_bridge" in lms:
+                    b_kind = "LAKE_BRIDGE"
+                elif "island_bridge" in lms:
+                    b_kind = "ISLAND_BRIDGE"
+                elif "river_bridge" in lms:
+                    b_kind = "RIVER_BRIDGE"
+                else:
+                    b_kind = "BRIDGE"
+                bridge_tag = f" [{b_kind} back to visited]" if nb_visited else f" [{b_kind}]"
 
         stall_cnt = sum(1 for st in snapshot.stalled_in_room if st == f"EXIT:{d}" or st.startswith(f"EXIT:{d}:"))
         stall_tag = f" [STALLED x{stall_cnt} — PICK ANOTHER ACTION]" if stall_cnt > 0 else ""
@@ -1243,7 +1254,13 @@ def _summarize_cave(snapshot: HippocampusSnapshot) -> str:
     tc, tr = px_to_tile(rm.cave_xy[0], rm.cave_xy[1])
     if rm.stairs_unreachable:
         return f"  stairs @ tile({tc},{tr}) [BLOCKED by blocks — use push_block first!]"
-    status = f"visited ({rm.cave_kind})" if rm.cave_visited else "UNVISITED entrance/mouth"
+    if rm.cave_visited:
+        if rm.cave_contents:
+            status = f"visited {rm.cave_kind}({', '.join(rm.cave_contents[:4])})"
+        else:
+            status = f"visited ({rm.cave_kind})"
+    else:
+        status = "UNVISITED entrance/mouth"
     if not rm.cave_visited and "island" in rm.landmarks:
         status = "UNVISITED entrance/mouth ON ISLAND"
     return f"  entrance @ tile({tc},{tr}) [{status}] -> action `enter_cave`"
@@ -1277,6 +1294,53 @@ def _summarize_enemies(snapshot: HippocampusSnapshot) -> str:
     if carriers:
         parts.append(f"carrying_item={carriers}")
     return "  " + ", ".join(parts)
+
+
+def _format_bearing(from_c: int, from_r: int, to_c: int, to_r: int) -> str:
+    """Pure coordinate delta from ``(from_c, from_r)`` to ``(to_c, to_r)`` (N decreases row, E increases col)."""
+    dc = int(to_c) - int(from_c)
+    dr = int(to_r) - int(from_r)
+    if dc == 0 and dr == 0:
+        return "HERE"
+    bits: list[str] = []
+    if dc > 0:
+        bits.append(f"{dc}E")
+    elif dc < 0:
+        bits.append(f"{-dc}W")
+    if dr > 0:
+        bits.append(f"{dr}S")
+    elif dr < 0:
+        bits.append(f"{-dr}N")
+    return ", ".join(bits)
+
+
+def _summarize_bearings(snapshot: HippocampusSnapshot) -> str:
+    """Fair relative bearings from current screen to already-observed graph anchors (zero unseen info)."""
+    layer, cur_c, cur_r, sub = snapshot.current_loc
+    if sub != "main":
+        return ""
+    items: list[str] = []
+    if snapshot.is_overworld:
+        sl = snapshot.ledger.start_loc
+        if sl is not None and sl[0] == "overworld" and (sl[1], sl[2]) != (cur_c, cur_r):
+            items.append(f"START({sl[1]},{sl[2]}) is {_format_bearing(cur_c, cur_r, sl[1], sl[2])}")
+        for d_loc in snapshot.ledger.dungeon_entrance_ow.values():
+            if d_loc[0] == "overworld" and (d_loc[1], d_loc[2]) != (cur_c, cur_r):
+                items.append(f"DUNGEON({d_loc[1]},{d_loc[2]}) is {_format_bearing(cur_c, cur_r, d_loc[1], d_loc[2])}")
+        for k, rm in sorted(snapshot.rooms.items()):
+            if k[0] == "overworld" and k[3] == "main" and rm.state != "seen" and "lake_bridge" in rm.landmarks:
+                if (k[1], k[2]) != (cur_c, cur_r):
+                    items.append(f"LAKE_BRIDGE({k[1]},{k[2]}) is {_format_bearing(cur_c, cur_r, k[1], k[2])}")
+                    break
+    else:
+        if snapshot.has_compass and snapshot.triforce_coord is not None:
+            tc, tr = snapshot.triforce_coord
+            if (tc, tr) != (cur_c, cur_r):
+                items.append(f"TRIFORCE({tc},{tr}) is {_format_bearing(cur_c, cur_r, tc, tr)}")
+        ent = snapshot.ledger.dungeon_entrance_room.get(layer)
+        if ent is not None and (ent[1], ent[2]) != (cur_c, cur_r):
+            items.append(f"ENTRANCE({ent[1]},{ent[2]}) is {_format_bearing(cur_c, cur_r, ent[1], ent[2])}")
+    return " | ".join(items)
 
 
 def build_user_prompt(
@@ -1336,9 +1400,16 @@ def build_user_prompt(
             "and write a clear, updated progression plan in `notes` for this next phase."
         )
     passable_hdr = ", ".join(_passable_doors(snapshot)) or "none"
-    parts.extend([
+    header_line = (
         f"TRIGGER: {trigger.value} | LOCATION: {loc[0]} col={loc[1]} row={loc[2]} ({loc[3]}){island_note} "
-        f"| LANDMARKS_HERE: {list(snapshot.current_room_mem.landmarks)}",
+        f"| LANDMARKS_HERE: {list(snapshot.current_room_mem.landmarks)}"
+    )
+    parts.append(header_line)
+    if not is_minimal:
+        bearings = _summarize_bearings(snapshot)
+        if bearings:
+            parts.append(f"BEARINGS (from here): {bearings}")
+    parts.extend([
         f"ENEMIES_HERE:\n{_summarize_enemies(snapshot)}",
         f"DOORS_HERE (PASSABLE: {passable_hdr}):\n{_summarize_doors(snapshot, include_landmarks=(not is_minimal))}",
         f"PICKUPS_HERE:\n{_summarize_pickups(snapshot)}",
